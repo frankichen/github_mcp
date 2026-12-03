@@ -154,7 +154,7 @@ def test_deleted_target_aborts(source, tmp_path, monkeypatch):
         safe.copy_snapshot(source, partial, seconds=5, rate=32 * 1024**2)
 
 
-@pytest.mark.parametrize("seconds,rate", [(0, 1024), (601, 1024), (float("nan"), 1024), (1, float("inf"))])
+@pytest.mark.parametrize("seconds,rate", [(0, 1024), (1801, 1024), (float("nan"), 1024), (1, float("inf"))])
 def test_unbounded_options_rejected(source, tmp_path, seconds, rate):
     with pytest.raises(safe.BackupError, match="INVALID"):
         safe.backup(source, tmp_path / "bad.sqlite", seconds=seconds, rate=rate)
@@ -203,3 +203,60 @@ def test_wal_database_without_sidecars(source, tmp_path):
     assert safe.backup(source, target, seconds=5, lock_dir=tmp_path / "locks")["status"] == "passed"
     with closing(sqlite3.connect(target)) as copied:
         assert copied.execute("SELECT count(*) FROM data").fetchone()[0] == 512
+
+
+def test_extended_budget_separates_copy_and_verification(source, tmp_path, monkeypatch):
+    real_popen = subprocess.Popen
+    stages = []
+    def capture(argv, **kwargs):
+        if stages:
+            assert stages[-1][2].poll() == 0
+        child = real_popen(argv, **kwargs)
+        stages.append(("--verify-only" in argv, float(argv[argv.index("--seconds") + 1]), child))
+        return child
+    monkeypatch.setattr(safe.subprocess, "Popen", capture)
+    target = tmp_path / "extended.sqlite"
+    result = safe.backup(source, target, seconds=1800, lock_dir=tmp_path / "locks")
+    assert result["integrity"] == "ok"
+    assert result["copy_seconds"] > 0 and result["verify_seconds"] > 0
+    assert len(stages) == 2
+    assert not stages[0][0] and 0 < stages[0][1] <= 600
+    assert stages[1][0] and 600 < stages[1][1] < 1800
+    with closing(sqlite3.connect(target)) as db:
+        assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+
+
+def test_extended_total_budget_does_not_extend_pinned_snapshot(source, tmp_path, monkeypatch):
+    monkeypatch.setattr(safe, "MAX_SNAPSHOT_SECONDS", 0.15)
+    target = tmp_path / "copy-timeout.sqlite"
+    started = time.monotonic()
+    with pytest.raises(safe.BackupError, match="DEADLINE.*copy|WORKER_FAILED.*copy"):
+        safe.backup(source, target, seconds=1800, rate=1024, lock_dir=tmp_path / "locks")
+    assert time.monotonic() - started < 4
+    assert not target.exists()
+    assert not list(tmp_path.glob(".backup-*"))
+
+
+def test_failed_verification_never_publishes(source, tmp_path, monkeypatch):
+    real_popen = subprocess.Popen
+    def corrupt_before_verification(argv, **kwargs):
+        if "--verify-only" in argv:
+            partial = Path(argv[argv.index("--destination") + 1])
+            partial.write_bytes(b"not a database")
+        return real_popen(argv, **kwargs)
+    monkeypatch.setattr(safe.subprocess, "Popen", corrupt_before_verification)
+    target = tmp_path / "unverified.sqlite"
+    with pytest.raises(safe.BackupError, match="WORKER_FAILED: verify"):
+        safe.backup(source, target, seconds=1800, lock_dir=tmp_path / "locks")
+    assert not target.exists()
+    assert not list(tmp_path.glob(".backup-*"))
+
+
+def test_space_reserve_fails_closed_before_copy(source, tmp_path):
+    target = tmp_path / "no-space.sqlite"
+    reserve = safe.shutil.disk_usage(tmp_path).free
+    with pytest.raises(safe.BackupError, match="INSUFFICIENT_SPACE"):
+        safe.backup(source, target, seconds=1800, lock_dir=tmp_path / "locks", min_free_bytes=reserve)
+    assert not target.exists()
+    assert not list(tmp_path.glob(".backup-*"))
+    assert safe.backup(source, target, seconds=5, lock_dir=tmp_path / "locks")["status"] == "passed"

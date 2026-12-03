@@ -5,10 +5,10 @@ After=docker.service
 [Service]
 Type=exec
 UMask=0077
-ExecStart=/usr/bin/python3 /opt/mygithub-maintenance/sqlite_backup.py --source /var/lib/docker/volumes/github_action_data/_data/mygithub12.db --destination /var/backups/mygithub12/mygithub12-%i.sqlite --lock-dir /run/mygithub-maintenance
+ExecStart=/usr/bin/python3 /opt/mygithub-maintenance/sqlite_backup.py --source /var/lib/docker/volumes/github_action_data/_data/mygithub12.db --destination /var/backups/mygithub12/mygithub12-%i.sqlite --lock-dir /run/mygithub-maintenance --seconds 1800 --min-free-bytes 8589934592
 RuntimeDirectory=mygithub-maintenance
 RuntimeDirectoryPreserve=yes
-RuntimeMaxSec=630
+RuntimeMaxSec=1830
 TimeoutStopSec=5
 KillMode=control-group
 Restart=no
