@@ -175,6 +175,15 @@ repositories:
       - maven-check
       - node-check
     max_timeout_seconds: 900
+    deployment:
+      enabled: true
+      self_deploy: false
+      environment: xyzl-pm-test
+      scope: fullstack
+      private_ci: true
+      profile: repo-auto-check
+      script: scripts/deploy_xyzl_pm_test.sh
+      status_file_env: XYZL_PM_TEST_DEPLOY_STATUS_FILE
     merge_policy:
       private_ci_authoritative: true
       required_private_ci_profile: repo-auto-check

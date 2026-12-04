@@ -26,6 +26,7 @@ from app.ci_repository_config import get_deployment_config, is_private_ci_enable
 
 REPOSITORY = "frankichen/sxt"
 P2P_REPOSITORY = "frankichen/p2p-server"
+XYZL_REPOSITORY = "frankichen/xyzl"
 ENVIRONMENT = "gongshi-test"
 SCOPE = "fullstack"
 PROFILE = "repo-auto-check"
@@ -554,6 +555,15 @@ def plan_test_deployment(repository, environment, commit_sha, private_ci_job_id,
         except Exception:
             reasons.append("P2P_DEPLOY_SCRIPT_UNAVAILABLE")
 
+    if repository == XYZL_REPOSITORY:
+        # Explicit policy is not enough: the exact main commit must contain the reviewed executor.
+        try:
+            item = _get_gh().get_repo(repository).get_contents(spec["script"], ref=commit_sha)
+            if isinstance(item, list) or getattr(item, "type", None) != "file":
+                reasons.append("XYZL_DEPLOY_SCRIPT_UNAVAILABLE")
+        except Exception:
+            reasons.append("XYZL_DEPLOY_SCRIPT_UNAVAILABLE")
+
     snapshot = _status_snapshot(repository) or {}
     current_release, _ = _release_snapshot(snapshot)
     component_scope = _deployment_change_scope(repository, commit_sha, current_release)
@@ -575,7 +585,7 @@ def plan_test_deployment(repository, environment, commit_sha, private_ci_job_id,
             or path.startswith("deploy/")
             for path in files
         )
-        migrations_changed = any(path.startswith("db/migrations/") for path in files)
+        migrations_changed = any(path.startswith("bed-admin-go/migrations/") for path in files) if repository == XYZL_REPOSITORY else any(path.startswith("db/migrations/") for path in files)
     if infra_changed and not allow_deploy_infrastructure_changes:
         reasons.append("DEPLOY_INFRASTRUCTURE_CHANGE_REQUIRES_EXPLICIT_ALLOW")
     current_release_id = (current_release or {}).get("release_id")
@@ -588,9 +598,14 @@ def plan_test_deployment(repository, environment, commit_sha, private_ci_job_id,
         if not frontend_included or repository in ("frankichen/auto_gupiao", P2P_REPOSITORY)
         else ["admin", "newadmin", "root", "app", "h5", "tester", "docs", "openapi"]
     )
+    if repository == XYZL_REPOSITORY:
+        frontend_components = ["bed-admin-frontend"]
     if repository == P2P_REPOSITORY:
         restart_services = ["p2p-lab"]
         health_endpoints = ["loopback-only-udp-smoke"]
+    elif repository == XYZL_REPOSITORY:
+        restart_services = ["bed-admin-go", "bed-admin-frontend"]
+        health_endpoints = ["/readyz", "/"]
     elif repository == "frankichen/auto_gupiao":
         restart_services = ["auto-gupiao"]
         health_endpoints = ["/"]
@@ -625,7 +640,7 @@ def plan_test_deployment(repository, environment, commit_sha, private_ci_job_id,
         "deploy_infrastructure_changed": infra_changed,
         "artifact_id": artifact_id or None,
         "artifact": artifact,
-        "backend_components": ["p2p-gateway", "p2p-signaling"] if repository == P2P_REPOSITORY else ([] if repository == "frankichen/auto_gupiao" else ["lenshub-api", "lenshub-worker", "lenshub-scheduler", "lenshub-admin-bootstrap", "goose"]),
+        "backend_components": ["bed-admin-go"] if repository == XYZL_REPOSITORY else (["p2p-gateway", "p2p-signaling"] if repository == P2P_REPOSITORY else ([] if repository == "frankichen/auto_gupiao" else ["lenshub-api", "lenshub-worker", "lenshub-scheduler", "lenshub-admin-bootstrap", "goose"])),
         "frontend_components": frontend_components,
         "restart_services": restart_services,
         "health_endpoints": health_endpoints,

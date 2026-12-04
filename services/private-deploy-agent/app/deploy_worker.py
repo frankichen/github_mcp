@@ -42,6 +42,15 @@ CONTRACTS = {
         "status_file": "DEVHUB_DEPLOY_STATUS_FILE",
         "status_default": "/var/lib/private-ci/devhub-production-status.json",
     },
+    "frankichen/xyzl": {
+        "workspace": "XYZL_DEPLOY_WORKSPACE",
+        "workspace_default": "/srv/private-ci/deploy-workspace/xyzl",
+        "script": "scripts/deploy_xyzl_pm_test.sh",
+        "environment": "xyzl-pm-test",
+        "scope": "fullstack",
+        "status_file": "XYZL_PM_TEST_DEPLOY_STATUS_FILE",
+        "status_default": "/var/lib/private-ci/xyzl-pm-test-status.json",
+    },
     "frankichen/auto_gupiao": {
         "workspace": "AUTO_GUPIAO_DEPLOY_WORKSPACE",
         "workspace_default": "/srv/private-ci/deploy-workspace/auto_gupiao",
@@ -68,6 +77,10 @@ def _status_path(contract):
 
 def _should_delegate_to_wsl(repository):
     """Delegate WSL-owned fixed contracts; auto_gupiao executes locally."""
+    # XYZL must always execute in the dedicated exact-main WSL worker, never on
+    # the controller host even if its generic deployment mode is misconfigured.
+    if repository == "frankichen/xyzl":
+        return True
     return (
         os.environ.get("DEPLOY_EXECUTION_MODE") == "claim_only"
         and repository in {"frankichen/sxt", "frankichen/devhub", "frankichen/p2p-server"}
@@ -133,9 +146,9 @@ def process_once() -> bool:
     init_deployment_db(); db = get_deploy_db()
     rows = db.execute(
         "SELECT deployment_id, repository FROM deployments "
-        "WHERE status='queued' AND repository IN (?, ?, ?, ?) "
+        "WHERE status='queued' AND repository IN (?, ?, ?, ?, ?) "
         "ORDER BY created_at LIMIT 20",
-        ("frankichen/sxt", "frankichen/devhub", "frankichen/auto_gupiao", "frankichen/p2p-server"),
+        ("frankichen/sxt", "frankichen/devhub", "frankichen/auto_gupiao", "frankichen/p2p-server", "frankichen/xyzl"),
     ).fetchall()
     if rows:
         _status_repository = rows[0]["repository"]
