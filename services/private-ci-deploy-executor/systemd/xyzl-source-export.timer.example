@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh XYZL CI main source bundle on a bounded cadence
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Persistent=true
+Unit=mygithub12-xyzl-source-export.service
+[Install]
+WantedBy=timers.target
