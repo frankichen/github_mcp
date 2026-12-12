@@ -435,15 +435,35 @@ if ! docker run -d \
     handle_controller_failure "controller_start" "controller start failed"
 fi
 
-controller_ready=0
-for _ in $(seq 1 30); do
-    if curl -fsS --noproxy '*' --max-time 3 http://127.0.0.1:8765/health >/dev/null 2>&1; then
-        controller_ready=1
-        break
-    fi
-    sleep 1
-done
-if [ "${controller_ready}" -ne 1 ]; then
+# Linux uptime is monotonic. Bound the total startup wait, not the probe count:
+# a refused connection is much faster than a 3s curl timeout.
+controller_clock() {
+    local uptime
+    read -r uptime _ < /proc/uptime || return 1
+    now_cs=$((10#${uptime/./}))
+}
+
+wait_for_controller() {
+    local now_cs deadline remaining probe
+    controller_clock || return 1
+    deadline=$((now_cs + 18000))
+    while (( now_cs < deadline )); do
+        remaining=$((deadline - now_cs))
+        probe=$((remaining < 300 ? remaining : 300))
+        printf -v probe '%d.%02d' "$((probe / 100))" "$((probe % 100))"
+        if curl -fsS --noproxy '*' --max-time "$probe" http://127.0.0.1:8765/health >/dev/null 2>&1; then
+            controller_clock && (( now_cs < deadline ))
+            return
+        fi
+        controller_clock || return 1
+        (( deadline - now_cs >= 100 )) || return 1
+        sleep 1
+        controller_clock || return 1
+    done
+    return 1
+}
+
+if ! wait_for_controller; then
     docker logs --tail 80 github-action-service >&2 || true
     handle_controller_failure "controller_health" "controller health failed"
 fi

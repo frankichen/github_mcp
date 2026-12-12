@@ -307,9 +307,6 @@ if name == "jq":
     sys.stdin.read()
     sys.exit(0)
 
-if name == "curl":
-    sys.exit(0 if os.environ.get("FAKE_HEALTH_MODE", "success") == "success" else 22)
-
 if name == "git":
     if "rev-parse" in args:
         print("a" * 40)
@@ -350,7 +347,7 @@ if name == "stat":
 if name == "openssl":
     sys.exit(0)
 
-if name in {"touch", "mount", "rm", "install", "sleep", "runuser", "mkdir", "chown", "chmod"}:
+if name in {"touch", "mount", "rm", "install", "runuser", "mkdir", "chown", "chmod"}:
     sys.exit(0)
 
 sys.exit(0)
@@ -369,7 +366,11 @@ def _stage_apply_fixes_repo(tmp_path):
     controller_scripts.mkdir(parents=True)
 
     staged_script = deploy_root / "apply-fixes.sh"
-    staged_script.write_bytes(APPLY_FIXES_SCRIPT.read_bytes())
+    # Advance only the staged script's monotonic clock, never wait on a real host.
+    staged_script.write_text(APPLY_FIXES_SCRIPT.read_text(encoding="utf-8").replace(
+        "read -r uptime _ < /proc/uptime || return 1",
+        'uptime="$fake_seconds.00"',
+    ), encoding="utf-8")
     staged_script.chmod(0o755)
     (deploy_root / "repositories.yml").write_text(
         "repositories: {}\n", encoding="utf-8"
@@ -402,13 +403,20 @@ def _run_apply_fixes(
     fake_tool = tmp_path / "fake-tool.py"
     fake_tool.write_text(FAKE_TOOL_SOURCE, encoding="utf-8")
     commands = (
-        "docker", "jq", "curl", "git", "systemctl", "touch", "mount", "rm",
-        "install", "sleep", "runuser", "systemd-run", "mkdir", "chown", "chmod",
+        "docker", "jq", "git", "systemctl", "touch", "mount", "rm",
+        "install", "runuser", "systemd-run", "mkdir", "chown", "chmod",
         "python3", "stat", "openssl",
     )
     bash_env = tmp_path / "bash_env"
     functions = ['_fake_tool() { "$FAKE_PYTHON" "$FAKE_TOOL_SCRIPT" "$@"; }']
     functions.extend(f'{command}() {{ _fake_tool {command} "$@"; }}' for command in commands)
+    functions.extend([
+        'fake_seconds=0',
+        'health_start=-1',
+        'sleep() { fake_seconds=$((fake_seconds + $1)); }',
+        'curl() { if (( health_start < 0 )); then health_start=$fake_seconds; fi; echo "curl $*" >> "$FAKE_CALL_LOG"; '
+        '[[ $FAKE_HEALTH_MODE == success || ( $FAKE_HEALTH_MODE == slow && $((fake_seconds - health_start)) -ge 105 ) ]]; }',
+    ])
     bash_env.write_text("\n".join(functions) + "\n", encoding="utf-8")
 
     call_log = tmp_path / "calls.log"
@@ -551,6 +559,20 @@ def test_apply_fixes_fail_stop_health_failure_preserves_candidates(tmp_path):
     assert f"docker rename {ROLLBACK_CONTAINER} github-action-service" not in calls
     assert "docker start github-action-service" not in calls
     assert state == {ROLLBACK_CONTAINER, "github-action-service"}
+    assert sum(call.startswith("curl ") for call in calls) == 180
+    assert "--max-time 1.00" in [c for c in calls if c.startswith("curl ")][-1]
+    assert "DX2_PHASE=preheat" not in output
+
+
+def test_slow_controller_reaches_preheat_and_post_verify(tmp_path):
+    result, calls, _ = _run_apply_fixes(tmp_path, failure_mode="fail-stop", health_mode="slow")
+    output = _output(result)
+    assert result.returncode == 0, output
+    assert output.index("DX2_PHASE=health") < output.index("DX2_PHASE=preheat")
+    assert output.index("DX2_PHASE=preheat") < output.index("DX2_PHASE=post_verify")
+    assert sum(call.startswith("docker run ") for call in calls) == 1
+    assert sum(call.startswith("curl ") for call in calls) == 106
+
 
 def test_apply_fixes_rejects_invalid_mode_before_controller_switch(tmp_path):
     result, calls, state = _run_apply_fixes(tmp_path, failure_mode="unsafe-value")
