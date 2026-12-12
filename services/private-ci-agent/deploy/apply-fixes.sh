@@ -255,21 +255,34 @@ sleep 2
 systemctl is-active --quiet private-ci-deploy-executor.service     || die "delegated deploy executor is not active after update"
 log "Delegated deploy executor synchronized and active"
 
-# P2P lab is a distinct service and a separate controller policy. Reuse only
-# the existing callback key's FILE PATH, never its value. The install helper
-# preserves all live Worker attempt-lease/claim fencing code.
-P2P_RUNTIME_INSTALLER="$REPO_ROOT/services/private-ci-deploy-executor/scripts/install_p2p_runtime.py"
-PYTHONPATH="$REPO_ROOT/services/private-ci-deploy-executor" python3 -m scripts.install_p2p_runtime || die "P2P runtime controlled installation failed"
-systemctl daemon-reload
-systemctl enable --now mygithub12-p2p-source-export.timer || die "P2P source mirror exporter timer unavailable"
-systemctl start mygithub12-p2p-source-export.service || die "P2P private CI source export failed"
-systemctl restart private-deploy-agent.service || die "P2P queue Worker restart failed"
-sleep 2
-systemctl is-active --quiet private-deploy-agent.service || die "P2P queue Worker not active"
-systemctl enable --now mygithub12-p2p-deploy-executor.service || die "P2P runner activation failed"
-sleep 2
-systemctl is-active --quiet mygithub12-p2p-deploy-executor.service || die "P2P runner not active"
-log "P2P Worker and isolated runner active; no P2P release was started"
+P2P_RUNTIME_CHANGED=1
+if [ -n "${EXPECTED_PARENT_BUILD_SHA}" ] \
+    && git -C "${REPO_ROOT}" cat-file -e "${EXPECTED_PARENT_BUILD_SHA}^{commit}" 2>/dev/null \
+    && git -C "${REPO_ROOT}" diff --quiet "${EXPECTED_PARENT_BUILD_SHA}" "${TARGET_BUILD_SHA}" -- \
+        services/private-ci-deploy-executor services/private-deploy-agent; then
+    P2P_RUNTIME_CHANGED=0
+fi
+
+if [ "${P2P_RUNTIME_CHANGED}" -eq 1 ]; then
+    # P2P lab is a distinct service and a separate controller policy. Reuse only
+    # the existing callback key's FILE PATH, never its value. The install helper
+    # preserves all live Worker attempt-lease/claim fencing code.
+    P2P_RUNTIME_INSTALLER="$REPO_ROOT/services/private-ci-deploy-executor/scripts/install_p2p_runtime.py"
+    PYTHONPATH="$REPO_ROOT/services/private-ci-deploy-executor" python3 -m scripts.install_p2p_runtime || die "P2P runtime controlled installation failed"
+    systemctl daemon-reload
+    systemctl enable --now mygithub12-p2p-source-export.timer || die "P2P source mirror exporter timer unavailable"
+    systemctl start mygithub12-p2p-source-export.service || die "P2P private CI source export failed"
+    systemctl restart private-deploy-agent.service || die "P2P queue Worker restart failed"
+    sleep 2
+    systemctl is-active --quiet private-deploy-agent.service || die "P2P queue Worker not active"
+    systemctl enable --now mygithub12-p2p-deploy-executor.service || die "P2P runner activation failed"
+    sleep 2
+    systemctl is-active --quiet mygithub12-p2p-deploy-executor.service || die "P2P runner not active"
+    log "P2P Worker and isolated runner active; no P2P release was started"
+
+else
+    log "P2P runtime unchanged between current and target build; skipping P2P runtime synchronization"
+fi
 
 # Controller/Agent 的 attempt-lease 协议必须先升级现有 Agent，再切换 Controller。
 # 新 Agent 给旧 Controller 多发送受控 header 是向后兼容的；反向顺序会让
