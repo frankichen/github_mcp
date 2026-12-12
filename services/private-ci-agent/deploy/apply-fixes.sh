@@ -18,6 +18,11 @@ REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 AGENT_DIR="/srv/private-ci/agent"
 CIWORKER_UID=1500
 
+GITHUB_APP_ID_FILE="/opt/github-action-service/secrets/mygithub12_github_app_id"
+GITHUB_APP_INSTALLATION_ID_FILE="/opt/github-action-service/secrets/mygithub12_github_app_installation_id"
+GITHUB_APP_PRIVATE_KEY_SOURCE="/opt/github-action-service/secrets/mygithub12_github_app_private_key"
+GITHUB_APP_PRIVATE_KEY_TARGET="/run/secrets/mygithub12_github_app_private_key"
+
 log() { echo "[deploy] $*"; }
 die()  { echo "[deploy] FAIL: $*" >&2; exit 1; }
 
@@ -356,6 +361,14 @@ docker build \
 # by the historical de-hosted compose project. Preserve its env/secrets and
 # data mounts, keep one exact rollback container, and bind only the local
 # Tailscale address used by de Nginx.
+GITHUB_APP_ID="$(tr -d '[:space:]' < "${GITHUB_APP_ID_FILE}")"
+GITHUB_APP_INSTALLATION_ID="$(tr -d '[:space:]' < "${GITHUB_APP_INSTALLATION_ID_FILE}")"
+[[ "${GITHUB_APP_ID}" =~ ^[0-9]+$ ]] || die "GitHub App ID file is invalid"
+[[ "${GITHUB_APP_INSTALLATION_ID}" =~ ^[0-9]+$ ]] || die "GitHub App installation ID file is invalid"
+[ -f "${GITHUB_APP_PRIVATE_KEY_SOURCE}" ] || die "GitHub App private key file is missing"
+[ "$(stat -c '%u:%g:%a' "${GITHUB_APP_PRIVATE_KEY_SOURCE}")" = "0:0:600" ] \
+    || die "GitHub App private key must be root:root mode 0600"
+
 ROLLBACK_CONTAINER="github-action-service-rollback-${BUILD_SHA:0:12}"
 if ! docker inspect github-action-service >/dev/null 2>&1; then
     die "existing github-action-service container is missing"
@@ -368,12 +381,22 @@ docker update --restart=no "${ROLLBACK_CONTAINER}" >/dev/null || true
 mapfile -t CONTROLLER_MOUNT_ARGS < <(
     docker inspect "${ROLLBACK_CONTAINER}" | jq -r '
         .[0].Mounts[] |
+        select(.Destination != "/run/secrets/mygithub12_fine_grained_pat") |
+        select(.Destination != "/run/secrets/github_classic_pat") |
+        select(.Destination != "/run/secrets/mygithub12_github_app_private_key") |
         "-v", (.Source + ":" + .Destination + (if .RW then "" else ":ro" end))'
+)
+CONTROLLER_MOUNT_ARGS+=(
+    "-v" "${GITHUB_APP_PRIVATE_KEY_SOURCE}:${GITHUB_APP_PRIVATE_KEY_TARGET}:ro"
 )
 if ! docker run -d \
     --name github-action-service \
     --restart unless-stopped \
-    --env-file <(docker inspect "${ROLLBACK_CONTAINER}" --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -E '/^(MYGITHUB12_BUILD_SHA|MYGITHUB10_BUILD_SHA|MYGITHUB12_VERSION|MYGITHUB10_VERSION|MYGITHUB12_RUNTIME_MODE|MYGITHUB10_RUNTIME_MODE)=/d') \
+    --env-file <(docker inspect "${ROLLBACK_CONTAINER}" --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -E '/^(GITHUB_AUTH_MODE|GITHUB_TOKEN|GITHUB_TOKEN_FILE|GITHUB_APP_ID|GITHUB_APP_INSTALLATION_ID|GITHUB_APP_PRIVATE_KEY_FILE|MYGITHUB12_BUILD_SHA|MYGITHUB10_BUILD_SHA|MYGITHUB12_VERSION|MYGITHUB10_VERSION|MYGITHUB12_RUNTIME_MODE|MYGITHUB10_RUNTIME_MODE)=/d') \
+    --env "GITHUB_AUTH_MODE=github_app" \
+    --env "GITHUB_APP_ID=${GITHUB_APP_ID}" \
+    --env "GITHUB_APP_INSTALLATION_ID=${GITHUB_APP_INSTALLATION_ID}" \
+    --env "GITHUB_APP_PRIVATE_KEY_FILE=${GITHUB_APP_PRIVATE_KEY_TARGET}" \
     --env "MYGITHUB12_RUNTIME_MODE=production" \
     --env "MYGITHUB12_BUILD_SHA=${BUILD_SHA}" \
     --env "MYGITHUB12_VERSION=${SERVICE_VERSION}" \
