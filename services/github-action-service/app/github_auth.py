@@ -12,6 +12,18 @@ from app.config import settings
 from app.exceptions import NotConfiguredError
 
 
+class InteractiveGithubRetry(GithubRetry):
+    """Do not hold an interactive MCP worker until GitHub's rate window resets."""
+
+    def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
+        # PyGithub otherwise sleeps until X-RateLimit-Reset (primary 403) or
+        # Retry-After (secondary 403/429). Let the original response reach
+        # Requester and its normal exception mapping instead.
+        if status_code in (403, 429):
+            return False
+        return super().is_retry(method, status_code, has_retry_after)
+
+
 class GitHubCredentialProvider:
     """Provide PAT or short-lived GitHub App installation credentials."""
 
@@ -35,7 +47,7 @@ class GitHubCredentialProvider:
         if not self.configured:
             raise NotConfiguredError()
         key = Path(settings.GITHUB_APP_PRIVATE_KEY_FILE or "").read_text(encoding="utf-8")
-        return Auth.AppAuth(settings.GITHUB_APP_ID, key)
+        return Auth.AppAuth(str(settings.GITHUB_APP_ID), key)
 
     def token(self, force_refresh: bool = False) -> str:
         if settings.GITHUB_AUTH_MODE != "github_app":
@@ -69,7 +81,7 @@ class GitHubCredentialProvider:
 
     def github(self) -> Github:
         auth = Auth.Token(self.token())
-        retry = GithubRetry(
+        retry = InteractiveGithubRetry(
             total=settings.GITHUB_API_RETRY_TOTAL,
             connect=settings.GITHUB_API_RETRY_TOTAL,
             read=settings.GITHUB_API_RETRY_TOTAL,
