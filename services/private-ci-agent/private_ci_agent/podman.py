@@ -9,6 +9,7 @@ import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
 
+from private_ci_agent import job_ram
 from private_ci_agent.config import resolve_worker_id
 from private_ci_agent.podman_resources import PodmanResourceManager
 
@@ -420,6 +421,7 @@ class PodmanRunner:
                     if not any(f.lower() in k.lower()
                                for f in ["TOKEN", "SECRET", "PASSWORD", "KEY", "AUTH"])}
 
+        job_ram.add_go_scratch(job_id, go_cache, cmd, safe_env)
         env_args = []
         for key, value in safe_env.items():
             env_args.extend(["--env", f"{key}={value}"])
@@ -657,6 +659,7 @@ class PodmanRunner:
                 "CI_PROFILE", "SXT_NOTIFICATION_NODE_CI_ENABLED",
             }
             safe_env.update({key: value for key, value in env.items() if key in allowed})
+        job_ram.add_go_scratch(job_id, go_cache, cmd, safe_env)
         env_args = []
         for key, value in safe_env.items():
             env_args.extend(["--env", f"{key}={value}"])

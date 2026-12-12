@@ -19,6 +19,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
+ReadWritePaths=-/run/privateci/ram/worker
 ReadWritePaths=/srv/private-ci/workers /srv/private-ci/cache /srv/private-ci/podman-storage /run/user/1500
 MemoryMax=3G
 CPUQuota=250%
