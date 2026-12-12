@@ -443,6 +443,8 @@ def _run_apply_fixes(
         env.pop("MYGITHUB12_DEPLOY_FAILURE_MODE", None)
     else:
         env["MYGITHUB12_DEPLOY_FAILURE_MODE"] = failure_mode
+    if p2p_runtime_unchanged:
+        env["MYGITHUB12_EXPECTED_PARENT_BUILD_SHA"] = "b" * 40
 
     result = subprocess.run(
         ["/bin/bash", str(staged_script)],
