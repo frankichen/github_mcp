@@ -8,6 +8,9 @@ def test_controller_switch_uses_github_app_and_drops_pat_mounts():
     assert 'GITHUB_AUTH_MODE=github_app' in source
     assert 'GITHUB_APP_PRIVATE_KEY_FILE=${GITHUB_APP_PRIVATE_KEY_TARGET}' in source
     assert 'mygithub12_github_app_private_key' in source
+    assert 'GitHub App ID file is missing' in source
+    assert 'GitHub App installation ID file is missing' in source
+    assert 'openssl pkey -in "${GITHUB_APP_PRIVATE_KEY_SOURCE}" -check -noout' in source
     assert 'select(.Destination != "/run/secrets/mygithub12_fine_grained_pat")' in source
     assert 'select(.Destination != "/run/secrets/github_classic_pat")' in source
     assert 'GITHUB_TOKEN_FILE|GITHUB_APP_ID|GITHUB_APP_INSTALLATION_ID|GITHUB_APP_PRIVATE_KEY_FILE' in source

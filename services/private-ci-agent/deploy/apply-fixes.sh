@@ -361,13 +361,17 @@ docker build \
 # by the historical de-hosted compose project. Preserve its env/secrets and
 # data mounts, keep one exact rollback container, and bind only the local
 # Tailscale address used by de Nginx.
+[ -f "${GITHUB_APP_ID_FILE}" ] || die "GitHub App ID file is missing"
+[ -f "${GITHUB_APP_INSTALLATION_ID_FILE}" ] || die "GitHub App installation ID file is missing"
+[ -f "${GITHUB_APP_PRIVATE_KEY_SOURCE}" ] || die "GitHub App private key file is missing"
 GITHUB_APP_ID="$(tr -d '[:space:]' < "${GITHUB_APP_ID_FILE}")"
 GITHUB_APP_INSTALLATION_ID="$(tr -d '[:space:]' < "${GITHUB_APP_INSTALLATION_ID_FILE}")"
 [[ "${GITHUB_APP_ID}" =~ ^[0-9]+$ ]] || die "GitHub App ID file is invalid"
 [[ "${GITHUB_APP_INSTALLATION_ID}" =~ ^[0-9]+$ ]] || die "GitHub App installation ID file is invalid"
-[ -f "${GITHUB_APP_PRIVATE_KEY_SOURCE}" ] || die "GitHub App private key file is missing"
 [ "$(stat -c '%u:%g:%a' "${GITHUB_APP_PRIVATE_KEY_SOURCE}")" = "0:0:600" ] \
     || die "GitHub App private key must be root:root mode 0600"
+openssl pkey -in "${GITHUB_APP_PRIVATE_KEY_SOURCE}" -check -noout >/dev/null 2>&1 \
+    || die "GitHub App private key is invalid"
 
 ROLLBACK_CONTAINER="github-action-service-rollback-${BUILD_SHA:0:12}"
 if ! docker inspect github-action-service >/dev/null 2>&1; then
