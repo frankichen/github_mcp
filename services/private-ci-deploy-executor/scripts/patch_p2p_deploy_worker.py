@@ -26,8 +26,10 @@ DELEGATE_OLD = 'repository in {"frankichen/sxt", "frankichen/devhub"}'
 DELEGATE_NEW = 'repository in {"frankichen/sxt", "frankichen/devhub", "frankichen/p2p-server"}'
 QUEUE_OLD = "WHERE status='queued' AND repository IN (?, ?, ?) "
 QUEUE_NEW = "WHERE status='queued' AND repository IN (?, ?, ?, ?) "
+QUEUE_PREFIX = "WHERE status='queued' AND repository IN ("
 TUPLE_OLD = '("frankichen/sxt", "frankichen/devhub", "frankichen/auto_gupiao"),'
 TUPLE_NEW = '("frankichen/sxt", "frankichen/devhub", "frankichen/auto_gupiao", "frankichen/p2p-server"),'
+TUPLE_P2P_PREFIX = '("frankichen/sxt", "frankichen/devhub", "frankichen/auto_gupiao", "frankichen/p2p-server"'
 LEASE_SIGNS = ("claim_owner", "lease_expires_at", "claim_generation=claim_generation+1", "state_revision=state_revision+1")
 
 
@@ -38,12 +40,16 @@ def _replace_once(text, before, after):
 
 
 def patch(text):
-    if not all(sign in text for sign in LEASE_SIGNS):
-        raise ValueError("unsafe Worker baseline: durable claim/lease state is missing")
     if REPOSITORY in text:
-        if all(item in text for item in (CONTRACT, DELEGATE_NEW, QUEUE_NEW, TUPLE_NEW)):
+        # A newer live Worker may already contain the complete P2P contract
+        # while evolving unrelated queue/lease implementation details. Treat
+        # that as an idempotent no-op instead of forcing the legacy baseline.
+        if all(item in text for item in (CONTRACT, DELEGATE_NEW, QUEUE_PREFIX, TUPLE_P2P_PREFIX)):
+            compile(text, "deploy_worker.py", "exec")
             return text
         raise ValueError("partially installed P2P Worker contract")
+    if not all(sign in text for sign in LEASE_SIGNS):
+        raise ValueError("unsafe Worker baseline: durable claim/lease state is missing")
     updated = _replace_once(text, INSERTION, CONTRACT + INSERTION)
     updated = _replace_once(updated, DELEGATE_OLD, DELEGATE_NEW)
     updated = _replace_once(updated, QUEUE_OLD, QUEUE_NEW)

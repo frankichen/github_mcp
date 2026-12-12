@@ -35,3 +35,14 @@ def test_incomplete_lease_fails_closed():
 def test_partial_contract_fails_closed():
     with pytest.raises(ValueError):
         patcher.patch(BASE + '\nrepo = "frankichen/p2p-server"\n')
+
+
+def test_already_installed_newer_worker_is_idempotent_without_legacy_lease_markers():
+    evolved = patcher.patch(BASE)
+    evolved = evolved.replace(patcher.QUEUE_NEW, "WHERE status='queued' AND repository IN (?, ?, ?, ?, ?) ")
+    evolved = evolved.replace(patcher.TUPLE_NEW, '("frankichen/sxt", "frankichen/devhub", "frankichen/auto_gupiao", "frankichen/p2p-server", "frankichen/xyzl"),')
+    evolved = evolved.replace('claim_owner = "owner"\n', '')
+    evolved = evolved.replace('lease_expires_at = "expires"\n', '')
+    evolved = evolved.replace('claim_generation = "claim_generation=claim_generation+1"\n', '')
+    evolved = evolved.replace('state_revision = "state_revision=state_revision+1"\n', '')
+    assert patcher.patch(evolved) == evolved
