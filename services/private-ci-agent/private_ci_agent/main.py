@@ -471,8 +471,9 @@ def _cleanup_job(job_id: str, workspace_mgr: WorkspaceManager) -> None:
         ),
     )
     cleanup_phase("workspace", lambda: workspace_mgr.cleanup(job_id))
-    if not failures:
-        cleanup_phase("job_ram", lambda: job_ram.release(_podman_binary, job_id))
+    cleanup_phase("job_ram", lambda: job_ram.release(
+        _podman_binary, job_id, workspace_mgr.workspace_root, remove=not failures,
+    ))
 
     if os.path.lexists(workspace):
         logger.error(
