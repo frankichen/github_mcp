@@ -76,7 +76,8 @@ def test_profile_is_explicit_and_only_full_ci_enables_node_gate(tmp_path, monkey
     e.log_manager = SimpleNamespace(upload=lambda *args: None)
     for profile in ("go-check", "repo-fast-check", "repo-auto-check"):
         job = SimpleNamespace(job_id="unit", repository="frankichen/sxt",
-                              profile=profile, commit_sha="a"*40, timeout_seconds=30)
+                              source_dir=str(tmp_path), profile=profile,
+                              commit_sha="a"*40, timeout_seconds=30)
         result = e._run_check(job, "go:.", "golang:1.26.4", str(tmp_path),
                               {"go":str(tmp_path)}, "gotest", "true")
         assert result["status"] == "passed"
