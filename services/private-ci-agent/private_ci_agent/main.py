@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 
+from private_ci_agent import job_ram
 from private_ci_agent.config import load_config, load_profiles, refresh_proxy_before_external_access
 from private_ci_agent.controller_client import ControllerClient
 from private_ci_agent.executor import JobExecutor
@@ -247,6 +248,11 @@ def _run_job_lifecycle(job: Job, client, config: dict, workspace_mgr: WorkspaceM
                        max_source_bytes: int, podman_runner: PodmanRunner) -> None:
     """Execute one leased Job and always run terminal cleanup."""
     try:
+        ram = job_ram.reserve(job.job_id)
+        if ram is not None:
+            workspace_mgr = WorkspaceManager(str(ram))
+        else:
+            logger.info("CI scratch using disk fallback: job=%s", job.job_id)
         _execute_job(
             job, client, config, workspace_mgr,
             max_source_bytes, podman_runner,
@@ -465,6 +471,9 @@ def _cleanup_job(job_id: str, workspace_mgr: WorkspaceManager) -> None:
         ),
     )
     cleanup_phase("workspace", lambda: workspace_mgr.cleanup(job_id))
+    cleanup_phase("job_ram", lambda: job_ram.release(
+        _podman_binary, job_id, workspace_mgr.workspace_root, remove=not failures,
+    ))
 
     if os.path.lexists(workspace):
         logger.error(

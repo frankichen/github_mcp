@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+from private_ci_agent import job_ram
 from private_ci_agent.config import resolve_worker_id
 from private_ci_agent.podman_resources import PodmanResourceManager
 
@@ -126,7 +127,16 @@ class ServiceManager:
             return SERVICE_DATA_DESTINATIONS["postgres"]
         return SERVICE_DATA_DESTINATIONS[service]
 
+    def _data_mount(self, volumes, kind):
+        source = volumes[kind]
+        # With keep-id, container root maps to a subordinate host UID.
+        flags = "Z,U" if os.path.isabs(source) else "Z"
+        return f"{source}:{self._volume_destination(kind)}:{flags}"
+
     def _create_job_volume(self, job_id: str, suffix: str, service: str, error_code: str = "SERVICE_SETUP_FAILED") -> str:
+        ram = job_ram.service_dir(job_id, service)
+        if ram is not None:
+            return ram
         volume = self._volume_name(suffix, service)
         self._run(
             ["volume", "create", *self.resources.label_args(job_id, f"{service}-data"), volume],
@@ -172,7 +182,7 @@ class ServiceManager:
                 )
 
             for kind in requested:
-                self._create_job_volume(job_id, suffix, kind)
+                volumes[kind] = self._create_job_volume(job_id, suffix, kind)
 
             pod_args = [
                 "pod", "create", "--name", network,
@@ -196,7 +206,7 @@ class ServiceManager:
                     "--name", names["postgres"],
                     *self.resources.label_args(job_id, "postgres"),
                     "--pod", network, "--user", "0",
-                    "-v", f"{volumes['postgres']}:{self._volume_destination('postgres')}:Z",
+                    "-v", self._data_mount(volumes, 'postgres'),
                     "-e", "POSTGRES_USER=lenshub",
                     "-e", f"POSTGRES_PASSWORD={db_password}",
                     "-e", "POSTGRES_DB=postgres",
@@ -212,7 +222,7 @@ class ServiceManager:
                     "--name", names["redis"],
                     *self.resources.label_args(job_id, "redis"),
                     "--pod", network,
-                    "-v", f"{volumes['redis']}:{self._volume_destination('redis')}:Z",
+                    "-v", self._data_mount(volumes, 'redis'),
                     self.images["redis"], "redis-server", "--save", "", "--appendonly", "no",
                 ], "REDIS_UNAVAILABLE", resource_type="redis",
                     operation="start_container", image=self.images["redis"],
@@ -224,7 +234,7 @@ class ServiceManager:
                     "--name", names["rabbitmq"],
                     *self.resources.label_args(job_id, "rabbitmq"),
                     "--pod", network,
-                    "-v", f"{volumes['rabbitmq']}:{self._volume_destination('rabbitmq')}:Z",
+                    "-v", self._data_mount(volumes, 'rabbitmq'),
                     "-e", f"RABBITMQ_DEFAULT_USER={rabbit_user}",
                     "-e", f"RABBITMQ_DEFAULT_PASS={rabbit_password}",
                     "-e", f"RABBITMQ_DEFAULT_VHOST={rabbit_vhost}",
@@ -601,7 +611,8 @@ class MultiDataPlaneServiceManager(ServiceManager):
                 error_code = _MULTI_POSTGRES.get(kind, {}).get(
                     "error_code", "REDIS_UNAVAILABLE" if kind == "redis" else "RABBITMQ_UNAVAILABLE",
                 )
-                created_volumes.append(self._create_job_volume(job_id, suffix, kind, error_code))
+                volumes[kind] = self._create_job_volume(job_id, suffix, kind, error_code)
+                created_volumes.append(volumes[kind])
 
             pod_command = [
                 "pod", "create", "--name", network,
@@ -629,7 +640,7 @@ class MultiDataPlaneServiceManager(ServiceManager):
                         *self.resources.label_args(job_id, kind),
                         "--http-proxy=false", "--pod", network, "--user", "0",
                         *_MULTI_POSTGRES_LIMITS,
-                        "-v", f"{volumes[kind]}:{self._volume_destination(kind)}:Z",
+                        "-v", self._data_mount(volumes, kind),
                         "-e", "POSTGRES_USER=lenshub",
                         "-e", f"POSTGRES_PASSWORD={passwords[kind]}",
                         "-e", "POSTGRES_DB=postgres",
@@ -651,7 +662,7 @@ class MultiDataPlaneServiceManager(ServiceManager):
                         *self.resources.label_args(job_id, "redis"),
                         "--http-proxy=false", "--pod", network,
                         *_MULTI_REDIS_LIMITS,
-                        "-v", f"{volumes['redis']}:{self._volume_destination('redis')}:Z",
+                        "-v", self._data_mount(volumes, 'redis'),
                         self.images["redis"],
                     ],
                     "REDIS_UNAVAILABLE", resource_type="redis", operation="start_container",
@@ -665,7 +676,7 @@ class MultiDataPlaneServiceManager(ServiceManager):
                         *self.resources.label_args(job_id, "rabbitmq"),
                         "--http-proxy=false", "--pod", network,
                         *_MULTI_RABBITMQ_LIMITS,
-                        "-v", f"{volumes['rabbitmq']}:{self._volume_destination('rabbitmq')}:Z",
+                        "-v", self._data_mount(volumes, 'rabbitmq'),
                         "-e", "RABBITMQ_DEFAULT_USER=lenshub",
                         "-e", f"RABBITMQ_DEFAULT_PASS={rabbit_password}",
                         "-e", f"RABBITMQ_DEFAULT_VHOST={rabbit_vhost}",
