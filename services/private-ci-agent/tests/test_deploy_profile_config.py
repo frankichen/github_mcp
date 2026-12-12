@@ -565,8 +565,9 @@ def test_apply_fixes_success_path_continues_in_fail_stop_mode(tmp_path):
     assert "DONE. Workers restarted with shared images and worker-local caches preheated." in _output(result)
     broker_calls = [call for call in calls if call.startswith("systemd-run ")]
     preheat_calls = [call for call in broker_calls if "prepare-" in call]
-    assert len(broker_calls) == 12
-    assert len(preheat_calls) == 7
+    assert len(broker_calls) == 13
+    assert len(preheat_calls) == 8
+    assert sum("prepare-node-chromium --watt-media" in call for call in preheat_calls) == 1
     assert all("--property=User=ciworker" in call for call in broker_calls)
     assert all("--property=Group=ciworker" in call for call in broker_calls)
     assert all("--setenv=HOME=/home/ciworker" in call for call in broker_calls)

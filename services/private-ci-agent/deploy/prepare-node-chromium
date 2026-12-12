@@ -5,7 +5,7 @@ set -euo pipefail
 # rootless Podman store. CI jobs use the same local tag from every branch and
 # worktree; a missing image is a deployment/preheat error, never a per-job pull.
 if [ "$(id -u)" != "1500" ]; then
-    echo "[node-image] run as ciworker (uid 1500)" >&2
+    echo "[ci-image] run as ciworker (uid 1500)" >&2
     exit 2
 fi
 
@@ -23,6 +23,13 @@ export TMPDIR="${BUILD_TMPDIR}" BUILDAH_TMPDIR="${BUILD_TMPDIR}"
 AGENT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="${PRIVATE_CI_NODE_CHROMIUM_IMAGE:-localhost/node-chromium:22}"
 BASE_IMAGE="docker.io/library/node:22"
+dockerfile=Dockerfile.node-chromium
+# Share only the rootless build procedure. No repository-supplied paths or tags.
+if [ "${1:-}" = "--watt-media" ]; then
+    IMAGE="localhost/watt-go-media:1.26.8-v1"
+    BASE_IMAGE="docker.io/library/golang:1.26.8"
+    dockerfile=Dockerfile.watt-go-media
+fi
 
 if [ -r /srv/private-ci/run/proxy.runtime.conf ]; then
     set -a
@@ -52,20 +59,20 @@ for proxy_var in HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_pro
 done
 
 if /usr/bin/podman image exists "${IMAGE}" 2>/dev/null; then
-    echo "[node-image] ready image=${IMAGE} source=local-store"
+    echo "[ci-image] ready image=${IMAGE} source=local-store"
     exit 0
 fi
 
 if ! /usr/bin/podman image exists "${BASE_IMAGE}" 2>/dev/null; then
-    echo "[node-image] base image missing locally: ${BASE_IMAGE}" >&2
+    echo "[ci-image] base image missing locally: ${BASE_IMAGE}" >&2
     exit 1
 fi
 
 context="$(mktemp -d /tmp/private-ci-node-chromium.XXXXXX)"
 trap 'rm -rf "${context}"' EXIT
-install -m 0644 "${AGENT_ROOT}/deploy/Dockerfile.node-chromium" "${context}/Dockerfile"
+install -m 0644 "${AGENT_ROOT}/deploy/${dockerfile}" "${context}/Dockerfile"
 
-echo "[node-image] building shared image=${IMAGE}"
+echo "[ci-image] building shared image=${IMAGE}"
 /usr/bin/buildah bud \
     --pull=never \
     --network=slirp4netns:allow_host_loopback=true \
@@ -74,7 +81,7 @@ echo "[node-image] building shared image=${IMAGE}"
     "${context}"
 
 /usr/bin/podman image exists "${IMAGE}" || {
-    echo "[node-image] image build did not produce ${IMAGE}" >&2
+    echo "[ci-image] image build did not produce ${IMAGE}" >&2
     exit 1
 }
-echo "[node-image] ready image=${IMAGE} source=local-store"
+echo "[ci-image] ready image=${IMAGE} source=local-store"

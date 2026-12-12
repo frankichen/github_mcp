@@ -118,6 +118,8 @@ if [ -n "${EXPECTED_PARENT_BUILD_SHA}" ] && [ "${EXPECTED_PARENT_BUILD_SHA}" = "
         || die "Python CI image preheat failed"
     run_ciworker_preheat "${AGENT_DIR}/deploy/prepare-node-chromium" \
         || die "Node Chromium image preheat failed"
+    run_ciworker_preheat "${AGENT_DIR}/deploy/prepare-node-chromium" --watt-media \
+        || die "Watt Go media image preheat failed"
     for worker_id in "${RECOVERY_WORKER_IDS[@]}"; do
         log "Recovery preheating worker-local Go cache worker=${worker_id}"
         run_ciworker_preheat --worker-id "${worker_id}" \
@@ -185,11 +187,17 @@ for f in prepare-python-ci prepare-node-chromium prepare-go-cache prepare-playwr
     log "  updated deploy/${f}"
 done
 install -o nobody -g nogroup -m 644 \
+    "${REPO_ROOT}/services/private-ci-agent/deploy/Dockerfile.watt-go-media" \
+    "${AGENT_DIR}/deploy/Dockerfile.watt-go-media"
+install -o nobody -g nogroup -m 644 \
     "${REPO_ROOT}/services/private-ci-agent/deploy/Dockerfile.node-chromium" \
     "${AGENT_DIR}/deploy/Dockerfile.node-chromium"
 install -o nobody -g nogroup -m 644 \
     "${REPO_ROOT}/services/private-ci-agent/deploy/Dockerfile.python-ci" \
     "${AGENT_DIR}/deploy/Dockerfile.python-ci"
+
+# Prepare the new image before activating workers that require it.
+run_ciworker_preheat "${AGENT_DIR}/deploy/prepare-node-chromium" --watt-media || die "Watt Go media image preheat failed"
 
 # Worker allowlist has one Python source of truth. Reuse it for directory
 # creation, Goose preheat, and post-deployment binary verification.
@@ -450,6 +458,7 @@ run_ciworker_preheat "${AGENT_DIR}/deploy/prepare-python-ci" || die "Python CI i
 # ── 6. 预热本地共享 Node Chromium 镜像 ─────────────────────
 log "Preheating shared local Node Chromium image"
 run_ciworker_preheat "${AGENT_DIR}/deploy/prepare-node-chromium" || die "Node Chromium image preheat failed"
+
 
 # ── 7. 为全部 Worker 分别预热可写 Go cache / Goose binary ───
 for worker_id in "${PRIVATE_CI_WORKER_IDS[@]}"; do

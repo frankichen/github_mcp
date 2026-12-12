@@ -1,0 +1,17 @@
+FROM docker.io/library/golang:1.26.8
+RUN set -eu; \
+    http_apt_proxy="${http_proxy:-${HTTP_PROXY:-}}"; \
+    https_apt_proxy="${https_proxy:-${HTTPS_PROXY:-${http_apt_proxy}}}"; \
+    set --; \
+    if [ -n "${http_apt_proxy}" ]; then \
+        set -- "$@" -o "Acquire::http::Proxy=${http_apt_proxy}"; \
+    fi; \
+    if [ -n "${https_apt_proxy}" ]; then \
+        set -- "$@" -o "Acquire::https::Proxy=${https_apt_proxy}"; \
+    fi; \
+    apt-get "$@" update; \
+    apt-get "$@" install -y --no-install-recommends ffmpeg; \
+    rm -rf /var/lib/apt/lists/*; \
+    ffmpeg -v error -f lavfi -i testsrc2=size=320x180:rate=15 -frames:v 2 -c:v libx264 -f mp4 /tmp/check.mp4; \
+    ffprobe -v error /tmp/check.mp4; \
+    rm /tmp/check.mp4
