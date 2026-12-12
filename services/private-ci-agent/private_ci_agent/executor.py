@@ -596,6 +596,11 @@ class JobExecutor:
             commands = node_commands_for_workspace(workspace, required_default, source_dir=source_dir)
         elif stack == "go":
             commands = go_commands_for_workspace(source_dir)
+            # Watt's provider tests generate MP4s using lavfi and libx264.
+            if (job is not None and job.repository == "frankichen/watt-robot"
+                    and workspace.get("path") in {"public-poc/account-issuer", "public-poc/sender"}
+                    and commands.get("image") == "docker.io/library/golang:1.26.8"):
+                commands["image"] = commands["selected_image"] = "localhost/watt-go-media:1.26.8-v1"
         elif stack == "python":
             commands = python_commands_for_workspace(
                 source_dir,
