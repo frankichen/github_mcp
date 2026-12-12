@@ -18,9 +18,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 AGENT_DIR="/srv/private-ci/agent"
 CIWORKER_UID=1500
 
-GITHUB_APP_ID_FILE="/opt/github-action-service/secrets/mygithub12_github_app_id"
-GITHUB_APP_INSTALLATION_ID_FILE="/opt/github-action-service/secrets/mygithub12_github_app_installation_id"
-GITHUB_APP_PRIVATE_KEY_SOURCE="/opt/github-action-service/secrets/mygithub12_github_app_private_key"
+GITHUB_APP_ID_FILE="${MYGITHUB12_GITHUB_APP_ID_FILE:-/opt/github-action-service/secrets/mygithub12_github_app_id}"
+GITHUB_APP_INSTALLATION_ID_FILE="${MYGITHUB12_GITHUB_APP_INSTALLATION_ID_FILE:-/opt/github-action-service/secrets/mygithub12_github_app_installation_id}"
+GITHUB_APP_PRIVATE_KEY_SOURCE="${MYGITHUB12_GITHUB_APP_PRIVATE_KEY_FILE:-/opt/github-action-service/secrets/mygithub12_github_app_private_key}"
 GITHUB_APP_PRIVATE_KEY_TARGET="/run/secrets/mygithub12_github_app_private_key"
 
 log() { echo "[deploy] $*"; }
