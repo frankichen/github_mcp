@@ -34,6 +34,41 @@ logger = logging.getLogger(__name__)
 def _error_response(code: str, message: str, retryable: bool = False, details: dict = None) -> dict:
     return {"ok": False, "error": {"code": code, "message": message, "retryable": retryable, "details": details or {}}}
 
+
+def _github_rate_limit_response(exc: GithubException) -> Optional[dict]:
+    """Preserve provider rate-limit timing without exposing the raw response."""
+    headers = {str(k).lower(): str(v) for k, v in (exc.headers or {}).items()}
+    message = str(exc.data.get("message", "")) if isinstance(exc.data, dict) else str(exc.data or "")
+    remaining = headers.get("x-ratelimit-remaining")
+    retry_after = headers.get("retry-after")
+    if exc.status != 429 and not (
+        exc.status == 403
+        and (isinstance(exc, RateLimitExceededException) or remaining == "0" or retry_after or "rate limit" in message.lower())
+    ):
+        return None
+    details: dict = {"status": exc.status}
+    for header, field in (
+        ("x-ratelimit-limit", "limit"),
+        ("x-ratelimit-remaining", "remaining"),
+        ("x-ratelimit-reset", "reset_epoch"),
+        ("retry-after", "retry_after_seconds"),
+    ):
+        value = headers.get(header, "")
+        if value.isascii() and value.isdecimal() and len(value) <= 12:
+            details[field] = int(value)
+    if "reset_epoch" in details:
+        try:
+            details["reset_at"] = datetime.fromtimestamp(details["reset_epoch"], timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            pass
+    return _error_response(
+        "GITHUB_RATE_LIMITED",
+        "GitHub API rate limit reached. Retry after the provider's indicated limit window.",
+        retryable=True,
+        details=details,
+    )
+
+
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SEMANTIC_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 
@@ -252,6 +287,8 @@ def get_github_repository(repository: str) -> dict:
             "allow_rebase_merge": getattr(repo, "allow_rebase_merge", None),
         }
     except GithubException as e:
+        if limited := _github_rate_limit_response(e):
+            return limited
         if e.status == 404:
             return {"ok": False, "error": {"code": "REPOSITORY_NOT_FOUND", "message": str(e), "retryable": False}}
         raise GitHubApiError(e.status, str(e))
@@ -307,6 +344,8 @@ def get_github_branch(repository: str, branch: str, base_branch: str = "") -> di
         try:
             b = repo.get_branch(branch)
         except GithubException as exc:
+            if limited := _github_rate_limit_response(exc):
+                return limited
             if exc.status == 404:
                 return {"ok": False, "error": {"code": "BRANCH_NOT_FOUND", "message": f"Branch '{branch}' not found", "retryable": False}}
             return {"ok": False, "error": {"code": "GITHUB_API_FAILED", "message": "GitHub failed while reading the branch", "retryable": True, "details": {"status": exc.status}}}
@@ -330,6 +369,8 @@ def get_github_branch(repository: str, branch: str, base_branch: str = "") -> di
                 result["ahead_by"] = comparison.ahead_by
                 result["behind_by"] = comparison.behind_by
             except GithubException as exc:
+                if limited := _github_rate_limit_response(exc):
+                    return limited
                 if exc.status == 404:
                     result["base_branch"] = base_branch
                     result["ahead_by"] = None
@@ -339,6 +380,8 @@ def get_github_branch(repository: str, branch: str, base_branch: str = "") -> di
 
         return result
     except GithubException as e:
+        if limited := _github_rate_limit_response(e):
+            return limited
         if e.status == 404:
             return {"ok": False, "error": {"code": "REPOSITORY_NOT_FOUND", "message": str(e), "retryable": False}}
         raise GitHubApiError(e.status, str(e))
@@ -572,7 +615,9 @@ def get_github_pull_request(repository: str, pull_number: int) -> dict:
         repo = gh.get_repo(repository)
         try:
             pr = repo.get_pull(pull_number)
-        except GithubException:
+        except GithubException as exc:
+            if limited := _github_rate_limit_response(exc):
+                return limited
             return {"ok": False, "error": {"code": "PULL_REQUEST_NOT_FOUND", "message": f"PR #{pull_number} not found", "retryable": False}}
 
         # GitHub 异步计算 mergeable；最多重读三次，避免把 unknown 当成可合并。
@@ -623,6 +668,8 @@ def get_github_pull_request(repository: str, pull_number: int) -> dict:
             "html_url": pr.html_url,
         }
     except GithubException as e:
+        if limited := _github_rate_limit_response(e):
+            return limited
         if e.status == 404:
             return {"ok": False, "error": {"code": "REPOSITORY_NOT_FOUND", "message": str(e), "retryable": False}}
         raise GitHubApiError(e.status, str(e))
