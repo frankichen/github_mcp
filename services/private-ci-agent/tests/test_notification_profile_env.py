@@ -34,7 +34,7 @@ def test_profile_and_dedicated_stage_reach_real_podman_arguments(
     executor.log_manager = SimpleNamespace(upload=lambda *_args: None)
     job = SimpleNamespace(
         job_id="integration-check", repository=repository, profile=profile,
-        commit_sha="a" * 40, timeout_seconds=30,
+        source_dir=str(tmp_path), commit_sha="a" * 40, timeout_seconds=30,
     )
 
     result = executor._run_check(
@@ -45,6 +45,8 @@ def test_profile_and_dedicated_stage_reach_real_podman_arguments(
     assert result["status"] == "passed"
     assert calls
     args = calls[-1]
+    assert f"{tmp_path.resolve()}:/repo:ro" in args
+    assert args[args.index("--workdir") + 1] == "/workspace"
     assert "CI_COMMIT_SHA=" + "a" * 40 in args
     assert "CI_PROFILE=" + profile in args
     assert ("SXT_NOTIFICATION_NODE_CI_ENABLED=1" in args) == marker_expected

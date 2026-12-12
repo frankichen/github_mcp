@@ -967,7 +967,9 @@ class JobExecutor:
                                          env=self._service_env(service_env), network_name=service_env.network if service_env else None,
                                          pass_proxy=pass_proxy, cancel_event=getattr(self, "cancel_event", None),
                                          container_discriminator=name,
-                                         allow_exec_tmpfs=label.startswith("gradle:"))
+                                         allow_exec_tmpfs=label.startswith("gradle:"),
+                                         repository_root=job.source_dir,
+                                         repository_workdir=label.startswith("go:"))
         self._upload_output(job.job_id, result)
         status = "passed" if result["exit_code"] == 0 else ("timed_out" if result["timed_out"] else ("cancelled" if result.get("cancelled") else "failed"))
         duration = time.time() - start
@@ -999,7 +1001,9 @@ class JobExecutor:
                                          network_name=service_env.network if service_env else None,
                                          pass_proxy=pass_proxy, cancel_event=getattr(self, "cancel_event", None),
                                          container_discriminator=step_name,
-                                         allow_exec_tmpfs=step_name.startswith("gradle:"))
+                                         allow_exec_tmpfs=step_name.startswith("gradle:"),
+                                         repository_root=job.source_dir,
+                                         repository_workdir=label.startswith("go:"))
         self._upload_output(job.job_id, result)
         status = "passed" if result["exit_code"] == 0 else ("timed_out" if result["timed_out"] else ("cancelled" if result.get("cancelled") else "failed"))
         duration = time.time() - start

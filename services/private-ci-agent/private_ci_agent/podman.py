@@ -320,6 +320,20 @@ class PodmanRunner:
             mounts.insert(0, "--tmpfs=/ci-cache:rw,nosuid,size=64m")
         return mounts, go_cache
 
+    @staticmethod
+    def _source_mounts(source_dir: str, repository_root: str | None = None,
+                       repository_workdir: bool = False, source_read_only: bool = False) -> list[str]:
+        """Use only the exact job checkout; never infer its root from parent depth."""
+        source = os.path.realpath(source_dir)
+        root = os.path.realpath(repository_root or source_dir)
+        if os.path.commonpath([source, root]) != root:
+            raise ValueError("workspace is outside the job repository")
+        relative = os.path.relpath(source, root)
+        target = f"/repo/{relative}" if repository_workdir and relative != "." else "/workspace"
+        mode = "ro,Z" if source_read_only else "Z"
+        return ["-v", f"{root}:/repo:ro", "-v", f"{source}:{target}:{mode}",
+                "--workdir", target]
+
     def run(
         self,
         image: str,
@@ -335,7 +349,6 @@ class PodmanRunner:
         """Run commands in an isolated rootless Podman container."""
         container_name = self._container_name(job_id, source_dir)
         cache_mounts, go_cache = self._cache_mounts(cache_dirs)
-        project_root = os.path.abspath(os.path.join(source_dir, os.pardir, os.pardir))
 
         cmd = [
             self.podman, "run",
@@ -356,11 +369,8 @@ class PodmanRunner:
             "--tmpfs=/tmp:rw,noexec,nosuid,size=256m",
             "--tmpfs=/run:rw,noexec,nosuid,size=64m",
             "--tmpfs=/data:rw,noexec,nosuid,size=64m",
-            "-v", f"{source_dir}:/workspace:Z",
-            "-v", f"{project_root}:/repo:ro",
-            "--workdir", "/workspace",
             "--network=none",
-        ] + cache_mounts + [
+        ] + self._source_mounts(source_dir) + cache_mounts + [
             "--entrypoint", "/bin/sh",
             image,
             "-c", " && ".join(commands),
@@ -557,6 +567,8 @@ class PodmanRunner:
         playwright_cache_writable: bool = False,
         container_discriminator: str = "",
         allow_exec_tmpfs: bool = False,
+        repository_root: str | None = None,
+        repository_workdir: bool = False,
     ) -> dict:
         """Run one command with explicit network and proxy boundaries."""
         # A repo-auto plan may intentionally run multiple stacks from the same
@@ -568,7 +580,6 @@ class PodmanRunner:
         cache_mounts, go_cache = self._cache_mounts(
             cache_dirs, playwright_cache_writable=playwright_cache_writable
         )
-        project_root = os.path.abspath(os.path.join(source_dir, os.pardir, os.pardir))
         net_arg = self._network_args(network, network_name)
         # Writable checkouts are owned by the Worker. Service pods already own
         # their keep-id user namespace, so member containers must not request a
@@ -596,10 +607,8 @@ class PodmanRunner:
             tmpfs_tmp,
             "--tmpfs=/run:rw,noexec,nosuid,size=64m",
             "--tmpfs=/data:rw,noexec,nosuid,size=64m",
-            "-v", f"{source_dir}:/workspace:{'ro,' if source_read_only else ''}Z",
-            "-v", f"{project_root}:/repo:ro",
-            "--workdir", "/workspace",
-        ] + net_arg + cache_mounts
+        ] + self._source_mounts(source_dir, repository_root, repository_workdir,
+                                source_read_only) + net_arg + cache_mounts
         for mount in extra_mounts or []:
             cmd.extend(["-v", mount])
         cmd += [
