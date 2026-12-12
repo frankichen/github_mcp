@@ -338,6 +338,13 @@ if name == "python3":
         print("wsl-ci-02")
     sys.exit(0)
 
+if name == "stat":
+    print("0:0:600")
+    sys.exit(0)
+
+if name == "openssl":
+    sys.exit(0)
+
 if name in {"touch", "mount", "rm", "install", "sleep", "runuser", "mkdir", "chown", "chmod"}:
     sys.exit(0)
 
@@ -391,7 +398,7 @@ def _run_apply_fixes(
     commands = (
         "docker", "jq", "curl", "git", "systemctl", "touch", "mount", "rm",
         "install", "sleep", "runuser", "systemd-run", "mkdir", "chown", "chmod",
-        "python3",
+        "python3", "stat", "openssl",
     )
     bash_env = tmp_path / "bash_env"
     functions = ['_fake_tool() { "$FAKE_PYTHON" "$FAKE_TOOL_SCRIPT" "$@"; }']
@@ -401,6 +408,15 @@ def _run_apply_fixes(
     call_log = tmp_path / "calls.log"
     state_path = tmp_path / "containers.state"
     state_path.write_text("github-action-service\n", encoding="utf-8")
+    app_secret_dir = tmp_path / "github-app-secrets"
+    app_secret_dir.mkdir()
+    app_id_file = app_secret_dir / "app_id"
+    installation_id_file = app_secret_dir / "installation_id"
+    private_key_file = app_secret_dir / "private_key.pem"
+    app_id_file.write_text("6179389\n", encoding="utf-8")
+    installation_id_file.write_text("191944802\n", encoding="utf-8")
+    private_key_file.write_text("test-private-key\n", encoding="utf-8")
+    private_key_file.chmod(0o600)
     env = os.environ.copy()
     env.update({
         "BASH_ENV": str(bash_env),
@@ -412,6 +428,9 @@ def _run_apply_fixes(
         "FAKE_DOCKER_RUN_CREATES_CONTAINER": "1" if docker_run_creates_container else "0",
         "FAKE_HEALTH_MODE": health_mode,
         "FAKE_GO_PREHEAT_FAIL_WORKER": go_preheat_fail_worker,
+        "MYGITHUB12_GITHUB_APP_ID_FILE": str(app_id_file),
+        "MYGITHUB12_GITHUB_APP_INSTALLATION_ID_FILE": str(installation_id_file),
+        "MYGITHUB12_GITHUB_APP_PRIVATE_KEY_FILE": str(private_key_file),
     })
     if failure_mode is None:
         env.pop("MYGITHUB12_DEPLOY_FAILURE_MODE", None)
