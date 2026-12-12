@@ -314,6 +314,11 @@ if name == "git":
     if "rev-parse" in args:
         print("a" * 40)
         sys.exit(0)
+    if os.environ.get("FAKE_P2P_RUNTIME_UNCHANGED") == "1":
+        if "cat-file" in args:
+            sys.exit(0)
+        if "diff" in args and "--quiet" in args:
+            sys.exit(0)
     sys.exit(1)
 
 if name == "systemctl":
@@ -391,6 +396,7 @@ def _run_apply_fixes(
     docker_run_creates_container=False,
     health_mode="success",
     go_preheat_fail_worker="",
+    p2p_runtime_unchanged=False,
 ):
     repo_root, staged_script = _stage_apply_fixes_repo(tmp_path)
     fake_tool = tmp_path / "fake-tool.py"
@@ -428,6 +434,7 @@ def _run_apply_fixes(
         "FAKE_DOCKER_RUN_CREATES_CONTAINER": "1" if docker_run_creates_container else "0",
         "FAKE_HEALTH_MODE": health_mode,
         "FAKE_GO_PREHEAT_FAIL_WORKER": go_preheat_fail_worker,
+        "FAKE_P2P_RUNTIME_UNCHANGED": "1" if p2p_runtime_unchanged else "0",
         "MYGITHUB12_GITHUB_APP_ID_FILE": str(app_id_file),
         "MYGITHUB12_GITHUB_APP_INSTALLATION_ID_FILE": str(installation_id_file),
         "MYGITHUB12_GITHUB_APP_PRIVATE_KEY_FILE": str(private_key_file),
@@ -459,6 +466,18 @@ def test_apply_fixes_installs_new_runtime_modules_without_allowlist(tmp_path):
     assert result.returncode == 0
     assert any("services.py" in call for call in calls if call.startswith("install "))
     assert "updated services.py" in _output(result)
+
+def test_apply_fixes_skips_unchanged_p2p_runtime(tmp_path):
+    result, calls, state = _run_apply_fixes(
+        tmp_path, failure_mode="fail-stop", p2p_runtime_unchanged=True
+    )
+
+    assert result.returncode == 0, _output(result)
+    assert "P2P runtime unchanged between current and target build; skipping P2P runtime synchronization" in _output(result)
+    assert not any("install_p2p_runtime" in call for call in calls)
+    assert not any("mygithub12-p2p-source-export" in call for call in calls)
+    assert state == {ROLLBACK_CONTAINER, "github-action-service"}
+
 
 def test_apply_fixes_default_mode_auto_rolls_back_start_failure(tmp_path):
     result, calls, state = _run_apply_fixes(
