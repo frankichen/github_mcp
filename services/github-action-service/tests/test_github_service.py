@@ -52,7 +52,7 @@ class TestAuth:
         assert data["error"] == "unauthorized"
 
     def test_correct_api_key_allowed(self, client):
-        with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+        with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
             mock_repo = MagicMock()
             mock_repo.default_branch = "main"
             mock_repo.get_contents.return_value = MagicMock(
@@ -112,7 +112,7 @@ class TestRepositoryAccess:
             assert data["error"] == "repository_not_allowed"
 
     def test_whitelisted_repo_allowed(self, client):
-        with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+        with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
             mock_repo = MagicMock()
             mock_repo.default_branch = "main"
             mock_repo.get_contents.return_value = MagicMock(
@@ -161,7 +161,7 @@ class TestPathValidation:
 class TestContentLimits:
     def test_single_file_too_large(self, client):
         with patch.object(settings, "MAX_FILE_CHARACTERS", 600):
-            with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+            with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
                 mock_repo = MagicMock()
                 mock_repo.default_branch = "main"
                 mock_gh.get_repo.return_value = mock_repo
@@ -186,7 +186,7 @@ class TestContentLimits:
 
     def test_total_content_too_large(self, client):
         with patch.object(settings, "MAX_TOTAL_CHARACTERS", 200):
-            with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+            with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
                 mock_repo = MagicMock()
                 mock_repo.default_branch = "main"
                 mock_gh.get_repo.return_value = mock_repo
@@ -210,7 +210,7 @@ class TestContentLimits:
 
     def test_too_many_files(self, client):
         with patch.object(settings, "MAX_FILES_PER_COMMIT", 3):
-            with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+            with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
                 mock_repo = MagicMock()
                 mock_repo.default_branch = "main"
                 mock_gh.get_repo.return_value = mock_repo
@@ -235,7 +235,7 @@ class TestContentLimits:
 
 class TestDefaultBranchWrite:
     def test_default_branch_write_denied(self, client):
-        with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+        with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
             mock_repo = MagicMock()
             mock_repo.default_branch = "main"
             mock_gh.get_repo.return_value = mock_repo
@@ -259,7 +259,7 @@ class TestDefaultBranchWrite:
 
 class TestSHAConflicts:
     def test_expected_sha_conflict(self, client):
-        with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+        with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
             mock_repo = MagicMock()
             mock_repo.default_branch = "main"
 
@@ -295,7 +295,7 @@ class TestSHAConflicts:
             assert data["error"] == "sha_conflict"
 
     def test_expected_head_sha_conflict(self, client):
-        with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+        with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
             mock_repo = MagicMock()
             mock_repo.default_branch = "main"
 
@@ -325,7 +325,7 @@ class TestSHAConflicts:
 
 class TestMultiFileCommit:
     def test_multiple_files_single_commit(self, client):
-        with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+        with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
             mock_repo = MagicMock()
             mock_repo.default_branch = "main"
 
@@ -415,7 +415,7 @@ class TestTokenLeak:
 
 class TestGitHubErrorMapping:
     def test_branch_not_found_maps_to_404(self, client):
-        with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+        with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
             mock_repo = MagicMock()
             mock_repo.default_branch = "main"
             mock_repo.get_branch.return_value = None
@@ -438,7 +438,7 @@ class TestGitHubErrorMapping:
     def test_create_branch_accepts_commit_sha_base_ref(self, client):
         base_sha = "a" * 40
         branch = "ai/sha-base"
-        with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+        with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
             mock_repo = MagicMock()
             mock_repo.default_branch = "main"
             mock_repo.get_branch.side_effect = lambda name: None if name == branch else (_ for _ in ()).throw(AssertionError("base ref must not be resolved as a branch"))
@@ -462,7 +462,7 @@ class TestGitHubErrorMapping:
             mock_repo.create_git_ref.assert_called_once_with(f"refs/heads/{branch}", base_sha)
 
     def test_branch_exists_maps_to_409(self, client):
-        with patch("app.routers.github._client._pygithub", create=True) as mock_gh:
+        with patch("app.github_client.GitHubClient._pygithub") as mock_gh:
             mock_repo = MagicMock()
             mock_repo.default_branch = "main"
             mock_branch = MagicMock()
