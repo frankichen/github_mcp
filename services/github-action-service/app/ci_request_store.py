@@ -187,6 +187,9 @@ def init_ci_request_schema(db) -> None:
     with db_core._db_write_lock:
         db.execute("BEGIN IMMEDIATE")
         try:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(ci_requests)")}
+            if "github_retry_epoch" not in columns:
+                db.execute("ALTER TABLE ci_requests ADD COLUMN github_retry_epoch REAL")
             _backfill_legacy_jobs(db)
             reconcile_pending_worker_requests_in_db(db)
             db.commit()
@@ -439,13 +442,14 @@ def get_ci_request_payload(request_id: str) -> dict:
     return _get_ci_request_payload_in_db(db_core._get_db(), request_id)
 
 
-def list_pending_ci_requests(limit: int = 100) -> list[dict]:
+def list_pending_ci_requests(limit: int = 100, *, retries_only: bool = False) -> list[dict]:
     db = db_core._get_db()
     rows = db.execute(
         """SELECT * FROM ci_requests
            WHERE phase IN ('accepted', 'preparing')
+             AND (github_retry_epoch <= ? OR (github_retry_epoch IS NULL AND NOT ?))
            ORDER BY created_at, request_id LIMIT ?""",
-        (min(max(int(limit), 1), 1000),),
+        (db_core.now_ts(), retries_only, min(max(int(limit), 1), 1000)),
     ).fetchall()
     return [_request_row_to_dict(row) for row in rows]
 
@@ -485,6 +489,8 @@ def dispatch_ci_request(
                 raise CIRequestRevisionConflictError(
                     f"expected={expected_revision} actual={row['revision']}"
                 )
+            if (row["github_retry_epoch"] or 0) > db_core.now_ts():
+                raise CIRequestTransitionError("GitHub retry window has not opened")
             if row["tree_sha"] and row["tree_sha"] != tree_sha:
                 raise CIRequestIdentityMismatchError("tree_sha")
             payload = _get_ci_request_payload_in_db(db, request_id)
@@ -528,6 +534,7 @@ def dispatch_ci_request(
             cursor = db.execute(
                 """UPDATE ci_requests
                    SET tree_sha = ?, worker_job_id = ?, phase = 'queued', status = 'queued',
+                       github_retry_epoch = NULL,
                        revision = revision + 1, updated_at = ?, last_event_id = ?
                    WHERE request_id = ? AND revision = ?
                      AND phase = 'preparing' AND status = 'preparing'""",
@@ -564,6 +571,7 @@ def transition_ci_request(
     terminal_reason: Optional[str] = None,
     failure_pack_id: Optional[str] = None,
     attestation_id: Optional[str] = None,
+    github_retry_epoch: Optional[float] = None,
     event_data: Optional[Mapping] = None,
 ) -> dict:
     """Advance one request with an explicit DB CAS inside one transaction."""
@@ -586,7 +594,10 @@ def transition_ci_request(
                 _assert_identity(row, expected_identity)
 
             current = (row["phase"], row["status"])
-            if target not in _ALLOWED_TRANSITIONS.get(current, set()):
+            if github_retry_epoch is not None:
+                if not current == target == ("preparing", "preparing"):
+                    raise CIRequestTransitionError("only a preparing request can wait for GitHub")
+            elif target not in _ALLOWED_TRANSITIONS.get(current, set()):
                 raise CIRequestTransitionError(f"{current} -> {target}")
 
             effective_worker_job_id = worker_job_id or row["worker_job_id"]
@@ -628,8 +639,9 @@ def transition_ci_request(
                 "revision = revision + 1",
                 "updated_at = ?",
                 "last_event_id = ?",
+                "github_retry_epoch = ?",
             ]
-            params = [target[0], target[1], now, event_id]
+            params = [target[0], target[1], now, event_id, github_retry_epoch]
             optional_values = {
                 "worker_job_id": worker_job_id,
                 "preflight_error_id": preflight_error_id,
@@ -922,6 +934,7 @@ def _request_row_to_dict(row) -> dict:
         "idempotency_key": row["idempotency_key"],
         "normalized_request_hash": row["normalized_request_hash"],
         "worker_job_id": row["worker_job_id"],
+        "github_retry_epoch": row["github_retry_epoch"],
         "preflight_error_id": row["preflight_error_id"],
         "preflight_error_code": row["preflight_error_code"],
         "terminal_reason": row["terminal_reason"],

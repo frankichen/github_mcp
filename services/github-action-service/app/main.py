@@ -29,6 +29,7 @@ async def lifespan(app: FastAPI):
     leader_lease_task = None
     try:
         from app.ci_database import init_db
+        from app.ci_request_dispatch import recover_pending_ci_requests
         from app.deployment_service import init_deployment_db
         from app.infrastructure_deployment_service import init_infrastructure_deployment_db
         from app.attestation_registry import init_registry_db
@@ -95,7 +96,9 @@ async def lifespan(app: FastAPI):
             )
         if generation.get("role") == "active":
             leader_lease_task = asyncio.create_task(
-                maintain_leader_lease(),
+                maintain_leader_lease(
+                    on_renewed=lambda: recover_pending_ci_requests(retries_only=True),
+                ),
                 name="runtime-leader-lease",
             )
     except Exception:
@@ -106,7 +109,6 @@ async def lifespan(app: FastAPI):
     try:
         from app.mcp_server import mcp
         if maintenance_leader.get("acquired"):
-            from app.ci_request_dispatch import recover_pending_ci_requests
             recovered_ci_requests = recover_pending_ci_requests()
             if recovered_ci_requests.get("scheduled"):
                 logger.warning(
