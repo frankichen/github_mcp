@@ -1,5 +1,7 @@
 # MCP 与 CI 部署服务
 
+**AI 开工必读**：[避免过度开发](docs/ai/开发必读-避免过度开发.md) · [项目指引](AGENTS.md)
+
 MyGithut12 `12.9.31` 修复 active stale Session 恢复对分叉 pinned base 的误拒绝：用 Git 精确 merge-base 验证 pinned base、任务 HEAD 与 live base 各自的前进链；跨分支文件/API 重叠诊断只进入审计，诊断不可用也不阻止只更新 Session 控制面身份。恢复不修改 Git refs 或 Workspace 基线，仍保留同分支 Writer 唯一性、Lease、HEAD/Tree、Scope 与 Session/Workspace CAS。
 
 MyGithut12 `12.9.30` 为 `frankichen/sxt` 的测试发布增加 Tree 等价 PR CI 凭据：仅当 Private CI 实测 Tree、GitHub 中该 CI Commit 的 Tree 与当前 main Commit 的 Tree 完全一致时才允许复用；CI 必须是 `ai/*` 分支上的完整 `repo-auto-check`、passed、exit 0 且未 superseded。普通主干发布仍优先要求 main SHA CI；其它仓库和控制器基础设施自部署继续要求 exact-main CI。详见 [SXT 快速发布 Tree 等价 CI 凭据](docs/sxt-fast-release-tree-equivalent-ci.md)。
