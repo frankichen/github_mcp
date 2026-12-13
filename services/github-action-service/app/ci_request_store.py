@@ -594,10 +594,14 @@ def transition_ci_request(
                 _assert_identity(row, expected_identity)
 
             current = (row["phase"], row["status"])
-            if github_retry_epoch is not None:
-                if not current == target == ("preparing", "preparing"):
-                    raise CIRequestTransitionError("only a preparing request can wait for GitHub")
-            elif target not in _ALLOWED_TRANSITIONS.get(current, set()):
+            if current == target == ("preparing", "preparing"):
+                # The only self-transitions are deferral and consuming a due
+                # deferral. The revision CAS below arbitrates competing wakes.
+                if github_retry_epoch is None and (
+                    row["github_retry_epoch"] is None or row["github_retry_epoch"] > db_core.now_ts()
+                ):
+                    raise CIRequestTransitionError("no GitHub retry is due")
+            elif github_retry_epoch is not None or target not in _ALLOWED_TRANSITIONS.get(current, set()):
                 raise CIRequestTransitionError(f"{current} -> {target}")
 
             effective_worker_job_id = worker_job_id or row["worker_job_id"]

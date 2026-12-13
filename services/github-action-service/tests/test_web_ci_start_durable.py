@@ -744,7 +744,9 @@ async def test_app_quota_reopens_and_dispatches_once_after_reset(start_mcp, monk
     monkeypatch.setattr(dispatch, "_perform_ci_request_preflight", lambda _: _preflight_success())
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(dispatch.process_ci_request, [rid] * 4))
-    assert len({r["worker_job_id"] for r in results}) == 1
+    assert len({r["worker_job_id"] for r in results if r["worker_job_id"]}) == 1
+    assert sum(e["event_data"].get("reason") == "GITHUB_RETRY_STARTED"
+               for e in requests.get_ci_request_events(rid)) == 1
     queued = requests.get_ci_request(rid)
     assert queued["phase"] == "queued" and queued["github_retry_epoch"] is None
     job = db.get_job(queued["worker_job_id"])
@@ -806,3 +808,54 @@ def test_secondary_throttle_without_time_has_bounded_backoff(isolated_db, monkey
     stopped = dispatch.process_ci_request(request["request_id"])
     assert stopped["terminal"] and stopped["github_retry_epoch"] is None
     assert _counts()["jobs"] == 0
+
+
+@pytest.mark.parametrize("interrupt", ["enqueue_failure", "crash_after_claim"])
+def test_consumed_quota_wake_does_not_repeat_github_on_local_failure(
+    isolated_db, monkeypatch, interrupt,
+):
+    now = [1000.0]
+    monkeypatch.setattr(db, "now_ts", lambda: now[0])
+    request, _ = _prepare_request("quota-claim")
+    rid = request["request_id"]
+    waiting = requests.transition_ci_request(
+        rid, request["revision"], "preparing", "preparing", github_retry_epoch=1010,
+    )
+    now[0] = 1010
+    calls = []
+
+    def preflight(current):
+        assert current["github_retry_epoch"] is None
+        assert current["revision"] == waiting["revision"] + 1
+        calls.append(current["request_id"])
+        return _preflight_success()
+
+    def fail_enqueue(*args, **kwargs):
+        raise RuntimeError("local enqueue failed")
+
+    with monkeypatch.context() as interrupted:
+        if interrupt == "enqueue_failure":
+            interrupted.setattr(dispatch, "_perform_ci_request_preflight", preflight)
+            interrupted.setattr(dispatch, "dispatch_ci_request", fail_enqueue)
+            assert dispatch.process_ci_request(rid)["phase"] == "preparing"
+        else:
+            def crash(_):
+                raise SystemExit("lost after durable claim")
+
+            interrupted.setattr(dispatch, "_perform_ci_request_preflight", crash)
+            with pytest.raises(SystemExit):
+                dispatch.process_ci_request(rid)
+
+    scheduled = []
+    monkeypatch.setattr(dispatch, "schedule_ci_request_preparation", lambda value: scheduled.append(value) or True)
+    for _ in range(4):
+        now[0] += 10
+        assert dispatch.recover_pending_ci_requests(retries_only=True)["scheduled"] == 0
+    assert scheduled == []
+    assert calls == ([rid] if interrupt == "enqueue_failure" else [])
+    _reopen_db()
+    assert dispatch.recover_pending_ci_requests()["scheduled"] == 1
+    assert scheduled == [rid]
+    monkeypatch.setattr(dispatch, "_perform_ci_request_preflight", preflight)
+    assert dispatch.process_ci_request(rid)["phase"] == "queued"
+    assert _counts() == {"requests": 1, "jobs": 1}

@@ -202,8 +202,9 @@ def _github_retry_epoch(exc: Exception, request: dict) -> float | None:
     if reset > now and limit.get("reset_at"):
         return max(reset + 1, now + retry_after)
     # Secondary throttling: respect Retry-After or wait at least a minute
-    # without a usable window. Only deferred transitions advance preparing.
-    attempts = request["revision"] - 1
+    # without a usable window. Preparing starts at revision 1; each retry
+    # adds a deferral and a claim event.
+    attempts = (request["revision"] - 1) // 2
     if attempts >= 3:
         return None
     return now + (retry_after or 60) * (2 ** attempts)
@@ -228,8 +229,19 @@ def process_ci_request(request_id: str) -> dict | None:
     if not request or request["phase"] != "preparing":
         return request
 
-    if (request.get("github_retry_epoch") or 0) > ci_database.now_ts():
-        return request  # Early replay must not contact GitHub.
+    if request.get("github_retry_epoch") is not None:
+        if request["github_retry_epoch"] > ci_database.now_ts():
+            return request  # Early replay must not contact GitHub.
+        # Consume this wake before any provider I/O. A local enqueue failure
+        # must not trigger another GitHub call on every leader tick. As with
+        # any interrupted preparation, startup or same-key replay still recovers it.
+        try:
+            request = transition_ci_request(
+                request_id, request["revision"], "preparing", "preparing",
+                event_data={"reason": "GITHUB_RETRY_STARTED"},
+            )
+        except CIRequestRevisionConflictError:
+            return get_ci_request(request_id)
     try:
         preflight = _perform_ci_request_preflight(request)
     except Exception as exc:
