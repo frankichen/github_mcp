@@ -84,7 +84,7 @@ async def _start(mcp, **overrides):
     return _structured_result(await mcp.call_tool("start_private_ci_job", args))
 
 
-def _durable_request(key="dispatch-key", *, commit_sha=COMMIT):
+def _durable_request(key="dispatch-key", *, commit_sha=COMMIT, base_sha=""):
     payload = {
         "schema": "private-ci-start-v2",
         "repository": "owner/repo",
@@ -95,7 +95,7 @@ def _durable_request(key="dispatch-key", *, commit_sha=COMMIT):
         "timeout_seconds": 900,
         "requested_priority": "normal",
         "priority": 100,
-        "base_sha": "",
+        "base_sha": base_sha,
         "force_rerun": False,
         "supersede_previous": False,
         "effective_config_digest": "config-v1",
@@ -678,3 +678,184 @@ def test_start_schema_has_first_class_idempotency_key_and_no_wait_source(isolate
     assert "wait_private_ci_job" not in source
     assert "sleep(" not in source
     assert "get_github_changed_files_result" not in source
+
+
+@pytest.mark.asyncio
+async def test_app_quota_reopens_and_dispatches_once_after_reset(start_mcp, monkeypatch):
+    from github.GithubException import GithubException
+    from app.config import settings
+
+    now = [1000.0]
+    monkeypatch.setattr(db, "now_ts", lambda: now[0])
+    monkeypatch.setattr(settings, "GITHUB_AUTH_MODE", "github_app")
+    first = await _start(start_mcp, base_sha=BASE)
+    rid = first["request_id"]
+    calls = []
+
+    class LimitedRepo:
+        def get_commit(self, ref):
+            calls.append(ref)
+            raise GithubException(403, {"message": "API rate limit exceeded"}, {
+                "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1400",
+                "Authorization": "never-persist-this",
+            })
+
+    monkeypatch.setattr(dispatch, "_get_github_service", lambda: object())
+    monkeypatch.setattr(dispatch.mygithub12, "_service_repo", lambda *_: LimitedRepo())
+    waiting = dispatch.process_ci_request(rid)  # real REF_NOT_FOUND exception chain
+    assert waiting["phase"] == "preparing" and not waiting["terminal"]
+    assert waiting["github_retry_epoch"] == 1401
+    assert waiting["worker_job_id"] is waiting["preflight_error_code"] is None
+    assert "never-persist-this" not in repr(requests.get_ci_request_events(rid))
+    _reopen_db()
+    replay = await _start(start_mcp, base_sha=BASE)
+    assert replay["request_id"] == rid and replay["github_retry_epoch"] == 1401
+    snapshot = _structured_result(await start_mcp.call_tool("get_private_ci_job", {"request_id": rid}))
+    assert snapshot["github_retry_epoch"] == 1401 and not snapshot["terminal"]
+    scheduled = []
+    monkeypatch.setattr(dispatch, "schedule_ci_request_preparation", lambda value: scheduled.append(value) or True)
+    now[0] = 1400
+    assert dispatch.recover_pending_ci_requests()["scheduled"] == 0
+    assert dispatch.recover_pending_ci_requests(retries_only=True)["scheduled"] == 0
+    assert dispatch.process_ci_request(rid)["revision"] == waiting["revision"]
+    assert calls == [COMMIT] and _counts() == {"requests": 1, "jobs": 0}
+    now[0] = 1401
+    # A standby tick must not dispatch; the next active leader tick wakes
+    # the durable request without a caller replay or another controller boot.
+    from app import runtime_generation
+
+    ticks = []
+
+    async def tick(_):
+        if len(ticks) == 2:
+            raise asyncio.CancelledError
+        ticks.append(len(ticks))
+
+    with monkeypatch.context() as leader:
+        leader.setattr(runtime_generation, "runtime_role", lambda: "active")
+        leader.setattr(runtime_generation, "heartbeat", lambda: None)
+        leader.setattr(runtime_generation, "acquire_leader", lambda **_: {"acquired": len(ticks) == 2})
+        leader.setattr(runtime_generation.asyncio, "sleep", tick)
+        with pytest.raises(asyncio.CancelledError):
+            await runtime_generation.maintain_leader_lease(
+                on_renewed=lambda: dispatch.recover_pending_ci_requests(retries_only=True),
+            )
+    assert scheduled == [rid]
+    monkeypatch.setattr(dispatch, "_perform_ci_request_preflight", lambda _: _preflight_success())
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(dispatch.process_ci_request, [rid] * 4))
+    assert len({r["worker_job_id"] for r in results if r["worker_job_id"]}) == 1
+    assert sum(e["event_data"].get("reason") == "GITHUB_RETRY_STARTED"
+               for e in requests.get_ci_request_events(rid)) == 1
+    queued = requests.get_ci_request(rid)
+    assert queued["phase"] == "queued" and queued["github_retry_epoch"] is None
+    job = db.get_job(queued["worker_job_id"])
+    assert job["base_sha"] == BASE and job["commit_sha"] == COMMIT
+    assert _counts() == {"requests": 1, "jobs": 1}
+    assert dispatch.recover_pending_ci_requests(retries_only=True)["scheduled"] == 0
+
+
+def test_compare_rate_limit_retries_but_rechecks_branch(isolated_db, monkeypatch):
+    from github.GithubException import GithubException
+    from app import github_utils
+    from app.config import settings
+
+    now = [1000.0]
+    monkeypatch.setattr(db, "now_ts", lambda: now[0])
+    monkeypatch.setattr(settings, "GITHUB_AUTH_MODE", "github_app")
+    request, _ = _durable_request("limited-compare", base_sha=BASE)
+    monkeypatch.setattr(dispatch, "_get_github_service", lambda: object())
+    monkeypatch.setattr(dispatch, "effective_ci_config_digest", lambda _: "config-v1")
+    monkeypatch.setattr(dispatch.mygithub12, "plan_private_ci_job", lambda *_: {
+        "applicable": True, "commit_sha": COMMIT, "tree_sha": TREE,
+    })
+    head = [COMMIT]
+    monkeypatch.setattr(dispatch.mygithub12, "resolve_identity", lambda *_, **kw: {
+        "commit_sha": kw.get("commit_sha", head[0]), "tree_sha": TREE,
+    })
+
+    class LimitedGitHub:
+        def get_repo(self, _):
+            raise GithubException(429, {"message": "Too many requests"}, {"Retry-After": "120"})
+
+    monkeypatch.setattr(github_utils, "_get_gh", LimitedGitHub)
+    waiting = dispatch.process_ci_request(request["request_id"])
+    assert waiting["github_retry_epoch"] == 1120
+    now[0] = 1120
+    head[0] = "d" * 40
+    failed = dispatch.process_ci_request(request["request_id"])
+    assert failed["preflight_error_code"] == "CI_PREFLIGHT_BRANCH_HEAD_MISMATCH"
+    assert failed["github_retry_epoch"] is None and _counts()["jobs"] == 0
+
+
+def test_secondary_throttle_without_time_has_bounded_backoff(isolated_db, monkeypatch):
+    from github.GithubException import GithubException
+    from app.config import settings
+
+    now = [1000.0]
+    monkeypatch.setattr(db, "now_ts", lambda: now[0])
+    monkeypatch.setattr(settings, "GITHUB_AUTH_MODE", "github_app")
+    request, _ = _durable_request("secondary-throttle")
+
+    def limited(_):
+        raise GithubException(429, {"message": "You have exceeded a secondary rate limit."}, {})
+
+    monkeypatch.setattr(dispatch, "_perform_ci_request_preflight", limited)
+    for delay in (60, 120, 240):
+        waiting = dispatch.process_ci_request(request["request_id"])
+        assert waiting["github_retry_epoch"] == now[0] + delay
+        now[0] += delay
+    stopped = dispatch.process_ci_request(request["request_id"])
+    assert stopped["terminal"] and stopped["github_retry_epoch"] is None
+    assert _counts()["jobs"] == 0
+
+
+@pytest.mark.parametrize("interrupt", ["enqueue_failure", "crash_after_claim"])
+def test_consumed_quota_wake_does_not_repeat_github_on_local_failure(
+    isolated_db, monkeypatch, interrupt,
+):
+    now = [1000.0]
+    monkeypatch.setattr(db, "now_ts", lambda: now[0])
+    request, _ = _prepare_request("quota-claim")
+    rid = request["request_id"]
+    waiting = requests.transition_ci_request(
+        rid, request["revision"], "preparing", "preparing", github_retry_epoch=1010,
+    )
+    now[0] = 1010
+    calls = []
+
+    def preflight(current):
+        assert current["github_retry_epoch"] is None
+        assert current["revision"] == waiting["revision"] + 1
+        calls.append(current["request_id"])
+        return _preflight_success()
+
+    def fail_enqueue(*args, **kwargs):
+        raise RuntimeError("local enqueue failed")
+
+    with monkeypatch.context() as interrupted:
+        if interrupt == "enqueue_failure":
+            interrupted.setattr(dispatch, "_perform_ci_request_preflight", preflight)
+            interrupted.setattr(dispatch, "dispatch_ci_request", fail_enqueue)
+            assert dispatch.process_ci_request(rid)["phase"] == "preparing"
+        else:
+            def crash(_):
+                raise SystemExit("lost after durable claim")
+
+            interrupted.setattr(dispatch, "_perform_ci_request_preflight", crash)
+            with pytest.raises(SystemExit):
+                dispatch.process_ci_request(rid)
+
+    scheduled = []
+    monkeypatch.setattr(dispatch, "schedule_ci_request_preparation", lambda value: scheduled.append(value) or True)
+    for _ in range(4):
+        now[0] += 10
+        assert dispatch.recover_pending_ci_requests(retries_only=True)["scheduled"] == 0
+    assert scheduled == []
+    assert calls == ([rid] if interrupt == "enqueue_failure" else [])
+    _reopen_db()
+    assert dispatch.recover_pending_ci_requests()["scheduled"] == 1
+    assert scheduled == [rid]
+    monkeypatch.setattr(dispatch, "_perform_ci_request_preflight", preflight)
+    assert dispatch.process_ci_request(rid)["phase"] == "queued"
+    assert _counts() == {"requests": 1, "jobs": 1}

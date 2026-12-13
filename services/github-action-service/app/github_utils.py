@@ -1164,7 +1164,25 @@ def get_github_pull_request_conflicts(repository: str, pull_number: int, expecte
     }
 
 
-def get_github_changed_files_result(repository: str, base_sha: str, head_sha: str, limit: int = 100) -> dict:
+def github_preflight_limit(exc: GithubException) -> Optional[dict]:
+    """Only defer App preflight on an actual GitHub quota or throttle signal."""
+    if settings.GITHUB_AUTH_MODE != "github_app":
+        return None
+    limited = _github_rate_limit_response(exc)
+    if not limited:
+        return None
+    details = limited["error"]["details"]
+    message = str(exc.data.get("message", "")) if isinstance(exc.data, dict) else ""
+    if (details.get("remaining") == 0 or details.get("retry_after_seconds")
+            or "secondary rate limit" in message.lower()):
+        return details
+    return None
+
+
+def get_github_changed_files_result(
+    repository: str, base_sha: str, head_sha: str, limit: int = 100, *,
+    propagate_rate_limit: bool = False,
+) -> dict:
     """Return auditable compare paths; never turn compare errors into an empty diff."""
     if not SHA_RE.fullmatch(base_sha or ""):
         return {"ok": False, "error_code": "CHANGED_FILES_BASE_MISSING", "message": "base_sha is required"}
@@ -1185,6 +1203,8 @@ def get_github_changed_files_result(repository: str, base_sha: str, head_sha: st
                 "warning_code": "CHANGED_FILES_TRUNCATED" if truncated else None,
                 "base_sha": base_sha, "head_sha": head_sha}
     except GithubException as exc:
+        if propagate_rate_limit and github_preflight_limit(exc):
+            raise
         status = getattr(exc, "status", None)
         logger.error("GitHub compare failed repository=%s base=%.12s head=%.12s status=%s", repository, base_sha, head_sha, status)
         return {"ok": False, "error_code": "CHANGED_FILES_COMPARE_FAILED",

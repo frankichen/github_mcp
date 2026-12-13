@@ -10,7 +10,9 @@ import re
 import threading
 import uuid
 
-from app import mygithub12
+from github.GithubException import GithubException
+
+from app import ci_database, mygithub12
 from app.ci_repository_config import get_repository_config, get_repository_policy_source
 from app.ci_request_store import (
     CIRequestRevisionConflictError,
@@ -20,7 +22,7 @@ from app.ci_request_store import (
     list_pending_ci_requests,
     transition_ci_request,
 )
-from app.github_utils import get_github_changed_files_result
+from app.github_utils import get_github_changed_files_result, github_preflight_limit
 
 logger = logging.getLogger(__name__)
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -144,6 +146,7 @@ def _perform_ci_request_preflight(request: dict) -> dict:
             request["repository"],
             base_sha,
             request["commit_sha"],
+            propagate_rate_limit=True,
         )
         if not changed.get("ok"):
             raise CIPreflightFailure(
@@ -185,6 +188,28 @@ def _mark_preflight_failed(request: dict, failure: CIPreflightFailure) -> dict:
         return get_ci_request(request["request_id"])
 
 
+def _github_retry_epoch(exc: Exception, request: dict) -> float | None:
+    # resolve_identity wraps get_commit errors in REF_NOT_FOUND; inspect the
+    # actual provider exception, never a generic failure's text/status.
+    while isinstance(exc, (CIPreflightFailure, mygithub12.MyGithub12Error)) and exc.__cause__:
+        exc = exc.__cause__
+    if not isinstance(exc, GithubException) or not (limit := github_preflight_limit(exc)):
+        return None
+
+    now = ci_database.now_ts()
+    reset = limit.get("reset_epoch", 0) if limit.get("remaining") == 0 else 0
+    retry_after = limit.get("retry_after_seconds", 0)
+    if reset > now and limit.get("reset_at"):
+        return max(reset + 1, now + retry_after)
+    # Secondary throttling: respect Retry-After or wait at least a minute
+    # without a usable window. Preparing starts at revision 1; each retry
+    # adds a deferral and a claim event.
+    attempts = (request["revision"] - 1) // 2
+    if attempts >= 3:
+        return None
+    return now + (retry_after or 60) * (2 ** attempts)
+
+
 def process_ci_request(request_id: str) -> dict | None:
     """Advance one durable Request; database state is the correctness gate."""
     request = get_ci_request(request_id)
@@ -204,11 +229,34 @@ def process_ci_request(request_id: str) -> dict | None:
     if not request or request["phase"] != "preparing":
         return request
 
+    if request.get("github_retry_epoch") is not None:
+        if request["github_retry_epoch"] > ci_database.now_ts():
+            return request  # Early replay must not contact GitHub.
+        # Consume this wake before any provider I/O. A local enqueue failure
+        # must not trigger another GitHub call on every leader tick. As with
+        # any interrupted preparation, startup or same-key replay still recovers it.
+        try:
+            request = transition_ci_request(
+                request_id, request["revision"], "preparing", "preparing",
+                event_data={"reason": "GITHUB_RETRY_STARTED"},
+            )
+        except CIRequestRevisionConflictError:
+            return get_ci_request(request_id)
     try:
         preflight = _perform_ci_request_preflight(request)
-    except CIPreflightFailure as failure:
-        return _mark_preflight_failed(request, failure)
-    except Exception:
+    except Exception as exc:
+        retry_at = _github_retry_epoch(exc, request)
+        if retry_at is not None:
+            try:
+                return transition_ci_request(
+                    request_id, request["revision"], "preparing", "preparing",
+                    github_retry_epoch=retry_at,
+                    event_data={"reason": "GITHUB_RATE_LIMITED", "github_retry_epoch": retry_at},
+                )
+            except CIRequestRevisionConflictError:
+                return get_ci_request(request_id)
+        if isinstance(exc, CIPreflightFailure):
+            return _mark_preflight_failed(request, exc)
         logger.exception("CI Request preflight failed unexpectedly: %s", request_id)
         return _mark_preflight_failed(
             request,
@@ -276,9 +324,9 @@ def schedule_ci_request_preparation(request_id: str) -> bool:
         return True
 
 
-def recover_pending_ci_requests(limit: int = 1000) -> dict:
-    """Reschedule accepted/preparing Requests after Controller restart."""
-    pending = list_pending_ci_requests(limit=limit)
+def recover_pending_ci_requests(limit: int = 1000, *, retries_only: bool = False) -> dict:
+    """Recover pending work on startup; leader ticks wake only due GitHub retries."""
+    pending = list_pending_ci_requests(limit=limit, retries_only=retries_only)
     scheduled = sum(
         schedule_ci_request_preparation(item["request_id"]) for item in pending
     )

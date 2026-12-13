@@ -10,7 +10,7 @@ from github.GithubException import GithubException
 
 from app.github_auth import InteractiveGithubRetry, credential_provider
 from app.config import settings
-from app import github_utils
+from app import ci_request_dispatch, github_utils
 
 
 class GithubInteractiveRateLimitTests(unittest.TestCase):
@@ -96,6 +96,31 @@ class GithubInteractiveRateLimitTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 403)
         self.assertIsNone(github_utils._github_rate_limit_response(ctx.exception))
         self.assertEqual(self.requests, 1)
+
+    def test_app_preflight_classifies_real_github_responses(self):
+        cases = [
+            (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1300"}, "API rate limit exceeded", 1301),
+            (429, {"Retry-After": "42", "X-RateLimit-Remaining": "123", "X-RateLimit-Reset": "5000"}, "Too many requests", 1042),
+            (403, {"Retry-After": "120"}, "You have exceeded a secondary rate limit.", 1120),
+            (401, {"Retry-After": "42"}, "Bad credentials", None),
+            (403, {"X-RateLimit-Remaining": "125", "X-RateLimit-Reset": "5000"}, "Resource not accessible by integration", None),
+            (429, {}, "Unexpected response from proxy", None),
+        ]
+        with (
+            patch.object(settings, "GITHUB_AUTH_MODE", "github_app"),
+            patch.object(ci_request_dispatch.ci_database, "now_ts", return_value=1000),
+        ):
+            for status, headers, message, expected in cases:
+                with self.subTest(status=status, message=message):
+                    self.replies = [(status, headers, {"message": message})]
+                    before = self.requests
+                    with self.assertRaises(GithubException) as ctx:
+                        self.client.get_repo("owner/repo")
+                    self.assertEqual(self.requests, before + 1)
+                    self.assertEqual(
+                        ci_request_dispatch._github_retry_epoch(ctx.exception, {"revision": 1}),
+                        expected,
+                    )
 
     def test_existing_short_500_retry_is_preserved(self):
         self.replies = [

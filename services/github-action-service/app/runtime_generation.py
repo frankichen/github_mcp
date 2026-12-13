@@ -8,7 +8,7 @@ import socket
 import sqlite3
 import time
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from app import mygithub12 as core
 from app.version import runtime_build_sha
@@ -107,6 +107,7 @@ async def maintain_leader_lease(
     lease_name: str = "controller-maintenance",
     ttl_seconds: int = DEFAULT_LEADER_TTL_SECONDS,
     renew_interval_seconds: float = DEFAULT_LEADER_RENEW_INTERVAL_SECONDS,
+    on_renewed: Callable[[], Any] | None = None,
 ) -> None:
     """Keep an active generation's lease alive while failing closed on errors."""
     if runtime_role() != "active":
@@ -124,6 +125,12 @@ async def maintain_leader_lease(
             # Readiness derives from the expiring database lease, so repeated
             # renewal failures automatically disable side effects.
             logger.exception("Runtime leader lease renewal failed")
+            continue
+        if result.get("acquired") and on_renewed is not None:
+            try:
+                await asyncio.to_thread(on_renewed)
+            except Exception:
+                logger.exception("Controller maintenance callback failed")
 
 
 def leader_status(lease_name: str = "controller-maintenance") -> dict[str, Any]:

@@ -519,6 +519,7 @@ def build_private_ci_snapshot_response(
         "failure_pack_available": bool(request and request.get("failure_pack_id")),
         "attestation_id": request.get("attestation_id") if request else None,
         "attestation_available": bool(request and request.get("attestation_id")),
+        "github_retry_epoch": request.get("github_retry_epoch") if request else None,
         "preflight_error": _private_ci_preflight_error(request),
         "next_actions": _private_ci_snapshot_next_actions(request_id, worker_job_id, terminal),
     })
@@ -578,6 +579,7 @@ def build_private_ci_start_response(request: dict) -> dict:
         "next_actions": next_actions,
         "deduplicated": bool(request.get("deduplicated")),
         "reused": bool(request.get("deduplicated")),
+        "github_retry_epoch": request.get("github_retry_epoch"),
         "preflight_error": preflight_error,
         "created_at": request.get("created_at"),
     }
