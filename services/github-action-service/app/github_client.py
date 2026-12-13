@@ -12,8 +12,11 @@ from app.exceptions import (
 class GitHubClient:
     def __init__(self):
         self._configured = credential_provider.configured
-        if self._configured:
-            self._pygithub = credential_provider.github()
+
+    @property
+    def _pygithub(self):
+        # The provider refreshes installation credentials; do not retain its token-bound client.
+        return credential_provider.github() if self._configured else None
 
     @property
     def configured(self) -> bool:
