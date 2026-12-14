@@ -46,6 +46,21 @@ async def manual_release_complete(request: Request):
     return result
 
 
+@router.post("/sxt-production-proof")
+async def sxt_production_proof(request: Request):
+    """Existing authenticated executor callback; read-only controller evidence."""
+    await _authorize(request)
+    from starlette.concurrency import run_in_threadpool
+    from app.sxt_production_proof import collect_sxt_production_proof
+    body = await request.json()
+    if not isinstance(body, dict) or set(body) != {"commit_sha", "private_ci_job_id"}:
+        raise HTTPException(status_code=422, detail={"error": "invalid_sxt_production_proof_request"})
+    result = await run_in_threadpool(collect_sxt_production_proof, body["commit_sha"], body["private_ci_job_id"])
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("error"))
+    return result
+
+
 @router.get("/assigned")
 async def deployment_assigned(request: Request):
     await _authorize(request)
