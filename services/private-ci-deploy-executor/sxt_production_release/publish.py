@@ -41,7 +41,11 @@ r=json.loads(p.read_text());dest=root/('qa' if wanted['mode']=='qa' else 'releas
 if r.get('node')!=node or r.get('descriptor')!=wanted or r.get('state')!='staged_only':raise ValueError('receipt mismatch')
 n=st.verify_tree(dest,wanted)
 if n!=r.get('files_verified'):raise ValueError('file count mismatch')
-print(json.dumps({'node':node,'status':'PASS','files_verified':n,'descriptor':wanted,'state':'staged_only'}))
+out={'node':node,'status':'PASS','files_verified':n,'descriptor':wanted,'state':'staged_only'}
+if wanted['mode']=='release':
+ out['checksums_sha256']=st.sha(dest/'checksums.sha256')
+ out['manifest_sha256']=st.sha(dest/'release-manifest.json')
+print(json.dumps(out))
 """
 
 def receipt_for(node,d):
@@ -52,6 +56,7 @@ def receipt_for(node,d):
   x=json.loads(r.stdout)
   if x.get('node')!=node or x.get('status') not in ('PASS','PENDING'):raise ValueError('invalid receipt result')
   if x['status']=='PASS' and (x.get('descriptor')!=d or x.get('state')!='staged_only' or type(x.get('files_verified'))!=int or x['files_verified']<1):raise ValueError('invalid receipt identity')
+  if x['status']=='PASS' and d['mode']=='release' and (not st.HEX.fullmatch(x.get('checksums_sha256','')) or not st.HEX.fullmatch(x.get('manifest_sha256',''))):raise ValueError('invalid release digest identity')
   return x
  except (OSError,ValueError,subprocess.SubprocessError):
   return {'node':node,'status':'CHECK_FAILED'}

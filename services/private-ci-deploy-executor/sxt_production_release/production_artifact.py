@@ -147,6 +147,10 @@ def verify_assembled(backend, assembled, sha, cache, expected_backend_checksum):
     the candidate's provenance fields. Self-consistent candidate checksums
     alone do not prove that the candidate contains the tested bytes.
     """
+    need(backend.is_dir() and not backend.is_symlink(),
+         'backend artifact directory invalid')
+    need(assembled.is_dir() and not assembled.is_symlink(),
+         'assembled artifact directory invalid')
     bm, backend_checksum, backend_files = verify_backend(backend, sha)
     need(backend_checksum == expected_backend_checksum,
          'tested backend checksum identity mismatch')

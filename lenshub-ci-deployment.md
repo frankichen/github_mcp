@@ -3,6 +3,9 @@
 > 最后更新：2026-07-24 | 维护者：xiaowu
 > 部署环境：新 Ubuntu 物理机 (gongshi-pc) + de 云服务器
 
+
+> **2026-12-14 正式环境当前入口：** SXT 公私双网关 / 中德美三区七节点以 `frankichen/github_mcp` 主干为唯一版本来源，所有 AI 统一使用版本化的固定入口 `sxt-production-release`，见 [正式发布执行器](services/private-ci-deploy-executor/sxt_production_release/README.md)。旧章节仅说明 CI/测试拓扑，不再作为正式切流操作步骤。禁止临时编写脚本代替正式发布工具；私有 CI 通过不等于获得正式发布授权；正式发布后必须验证实际运行版本及服务健康。
+
 ---
 
 ## 一、网络拓扑
