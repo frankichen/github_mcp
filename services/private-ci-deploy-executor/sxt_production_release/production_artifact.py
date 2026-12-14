@@ -117,6 +117,63 @@ def build_assets(cache,sha):
         return register_verified_build(cache,sha,source,out)
 
 
+def assembled_manifest(backend_manifest, rid, tree, backend_checksum, receipt):
+    """Only assembly-owned metadata may differ from the tested backend manifest."""
+    result = dict(backend_manifest)
+    result.update(
+        release_id=rid,
+        frontend_included=True,
+        frontend_reason='Exact local static input cache; all assets checksum verified',
+        staging_environment='production',
+        activation_allowed=False,
+        restart_services='api worker scheduler web',
+        assembly_provenance={
+            'git_tree_sha': tree,
+            'backend_build_release_id': backend_manifest['release_id'],
+            'backend_checksum_manifest_sha256': backend_checksum,
+            'static_cache_key': receipt['key'],
+            'static_built_from_git_sha': receipt['built_from_git_sha'],
+            'static_files_verified': len(receipt['files']),
+        },
+        operator_note='Fullstack production candidate assembled from exact main backend and local exact static inputs; no runtime configuration included',
+    )
+    return result
+
+
+def verify_assembled(backend, assembled, sha, cache, expected_backend_checksum):
+    """Read-only validation of an assembled package against independent inputs.
+
+    expected_backend_checksum must come from the verified test release, not
+    the candidate's provenance fields. Self-consistent candidate checksums
+    alone do not prove that the candidate contains the tested bytes.
+    """
+    bm, backend_checksum, backend_files = verify_backend(backend, sha)
+    need(backend_checksum == expected_backend_checksum,
+         'tested backend checksum identity mismatch')
+    key, identity = static_identity(sha)
+    _, receipt = cache_read(cache, key, identity)
+    m = json.loads((assembled/'release-manifest.json').read_text())
+    rid = m.get('release_id', '')
+    need(stage.RELEASE.fullmatch(rid) and rid.endswith(sha[:12]),
+         'assembled release identity mismatch')
+    expected_manifest = assembled_manifest(
+        bm, rid, git('rev-parse', sha+'^{tree}').decode().strip(), backend_checksum, receipt)
+    need(m.get('assembly_provenance') == expected_manifest['assembly_provenance'],
+         'assembled provenance mismatch')
+    need(m == expected_manifest, 'assembled release metadata mismatch')
+    expected = dict(backend_files)
+    expected.pop('release-manifest.json')
+    for name, value in receipt['files'].items():
+        need(name not in expected, 'static/backend artifact overlap:'+name)
+        expected[name] = value
+    n = stage.verify_tree(assembled, {'mode':'release','release_id':rid,'git_sha':sha})
+    actual = files(assembled)
+    actual.pop('release-manifest.json')
+    actual.pop('checksums.sha256')
+    need(actual == expected, 'assembled content differs from verified inputs')
+    return n
+
+
 def assemble(backend,sha,output,cache):
     tree=source_identity(sha);m,backend_checksum,backend_files=verify_backend(backend,sha);assets,receipt=build_assets(cache,sha)
     # Refresh the source gate just before assembly. A current remote-main check
@@ -128,11 +185,10 @@ def assemble(backend,sha,output,cache):
         out=pathlib.Path(temp)/rid;shutil.copytree(backend,out);(out/'checksums.sha256').unlink()
         for n,h in receipt['files'].items():
             target=out/n;need(not target.exists(),'static/backend artifact overlap:'+n);target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(assets/n,target);need(stage.sha(target)==h,'static copy mismatch')
-        m.update(release_id=rid,frontend_included=True,frontend_reason='Exact local static input cache; all assets checksum verified',staging_environment='production',activation_allowed=False,restart_services='api worker scheduler web',assembly_provenance={'git_tree_sha':tree,'backend_build_release_id':m['release_id'],'backend_checksum_manifest_sha256':backend_checksum,'static_cache_key':receipt['key'],'static_built_from_git_sha':receipt['built_from_git_sha'],'static_files_verified':len(receipt['files'])},operator_note='Fullstack production candidate assembled from exact main backend and local exact static inputs; no runtime configuration included')
-        # release_id in provenance refers to the source build, not the new formal package.
+        m = assembled_manifest(m, rid, tree, backend_checksum, receipt)
         (out/'release-manifest.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
         actual=files(out);need(all(actual[n]==h for n,h in backend_files.items() if n!='release-manifest.json'),'backend bytes changed during assembly');(out/'checksums.sha256').write_text(''.join(f'{h}  {n}\n' for n,h in sorted(actual.items())))
-        n=stage.verify_tree(out,{'mode':'release','release_id':rid,'git_sha':sha});os.rename(out,dest)
+        n=verify_assembled(backend,out,sha,cache,backend_checksum);os.rename(out,dest)
     return {'status':'FULLSTACK_ARTIFACT_VERIFIED','release_id':rid,'git_sha':sha,'git_tree_sha':tree,'directory':str(dest),'files_verified':n,'static_files_verified':len(receipt['files']),'checksums_sha256':stage.sha(dest/'checksums.sha256'),'static_cache_key':receipt['key']}
 
 
