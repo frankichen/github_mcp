@@ -263,11 +263,22 @@ sleep 2
 systemctl is-active --quiet private-ci-deploy-executor.service     || die "delegated deploy executor is not active after update"
 log "Delegated deploy executor synchronized and active"
 
+# Fixed SXT production tools are installed from the exact controller source.
+# This only installs the operator executable; it never starts a formal release.
+SXT_PRODUCTION_INSTALLER="$REPO_ROOT/services/private-ci-deploy-executor/scripts/install_sxt_production_runtime.py"
+python3 "$SXT_PRODUCTION_INSTALLER" --repo-root "$REPO_ROOT" --expected-sha "$TARGET_BUILD_SHA" || die "SXT production release tool installation failed"
+log "Fixed SXT production release tools installed; no SXT production activation"
+
 P2P_RUNTIME_CHANGED=1
 if [ -n "${EXPECTED_PARENT_BUILD_SHA}" ] \
     && git -C "${REPO_ROOT}" cat-file -e "${EXPECTED_PARENT_BUILD_SHA}^{commit}" 2>/dev/null \
     && git -C "${REPO_ROOT}" diff --quiet "${EXPECTED_PARENT_BUILD_SHA}" "${TARGET_BUILD_SHA}" -- \
-        services/private-ci-deploy-executor services/private-deploy-agent; then
+        services/private-ci-deploy-executor services/private-deploy-agent \
+        ":(exclude)services/private-ci-deploy-executor/sxt_production_release/**" \
+        ":(exclude)services/private-ci-deploy-executor/scripts/install_sxt_production_runtime.py" \
+        ":(exclude)services/private-ci-deploy-executor/tests/test_sxt_production_release.py" \
+        ":(exclude)services/private-ci-deploy-executor/tests/test_sxt_artifact_provenance.py" \
+        ":(exclude)services/private-ci-deploy-executor/tests/sxt_production_release_real_nginx.py"; then
     P2P_RUNTIME_CHANGED=0
 fi
 
