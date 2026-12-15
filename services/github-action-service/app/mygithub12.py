@@ -7,7 +7,6 @@ repository and never accepts shell commands, arbitrary Git URLs or host paths.
 from __future__ import annotations
 
 import ast
-import base64
 import fnmatch
 import hashlib
 import json
@@ -18,7 +17,6 @@ import sqlite3
 import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -29,8 +27,6 @@ MAX_FILE_BYTES = int(os.getenv("MYGITHUB12_INDEX_MAX_FILE_BYTES", str(512 * 1024
 DEFAULT_INDEX_RETENTION_PER_REPOSITORY = 50
 DEFAULT_EXPIRED_WORKSPACE_PIN_GRACE_SECONDS = 24 * 60 * 60
 MAX_EXPIRED_WORKSPACE_PIN_GRACE_SECONDS = 7 * 24 * 60 * 60
-DEFAULT_INDEX_BLOB_FETCH_WORKERS = 4
-MAX_INDEX_BLOB_FETCH_WORKERS = 8
 DEFAULT_INDEX_PROGRESS_BATCH_FILES = 32
 MAX_INDEX_PROGRESS_BATCH_FILES = 512
 DEFAULT_INDEX_PROGRESS_INTERVAL_SECONDS = 0.25
@@ -176,8 +172,18 @@ def _parse(value: str, expected: type, name: str, default: Any) -> Any:
     return item
 
 
+def _check_repository_allowed(service: Any, repository: str) -> None:
+    checker = getattr(service, "_check_repository_allowed", None)
+    if not callable(checker):
+        raise MyGithub12Error(
+            "REPOSITORY_NOT_ALLOWED",
+            "repository authorization service is unavailable",
+        )
+    checker(repository)
+
+
 def _service_repo(service: Any, repository: str):
-    service._check_repository_allowed(repository)
+    _check_repository_allowed(service, repository)
     raw = service.client.client if hasattr(service.client, "client") else service.client
     github = getattr(raw, "_pygithub", None) or getattr(service.client, "_pygithub", None)
     if github is None:
@@ -220,12 +226,6 @@ def _excluded(path: str) -> bool:
     return any(p in _EXCLUDED for p in parts) or base in _SENSITIVE or (base.startswith(".env") and base != ".env.example") or base.endswith((".pem", ".p12", ".pfx", ".key", ".crt"))
 
 
-def _decode_blob(repo: Any, sha: str) -> bytes:
-    blob = repo.get_git_blob(sha)
-    content = getattr(blob, "content", "") or ""
-    return base64.b64decode(content) if getattr(blob, "encoding", "base64") == "base64" else content.encode()
-
-
 def _binary_path(path: str) -> bool:
     return PurePosixPath(path).suffix.lower() in _BINARY_SUFFIXES
 
@@ -246,15 +246,6 @@ def _env_float(name: str, default: float, minimum: float, maximum: float) -> flo
     except ValueError:
         value = default
     return max(minimum, min(value, maximum))
-
-
-def _index_blob_fetch_workers() -> int:
-    return _env_int(
-        "MYGITHUB12_INDEX_BLOB_FETCH_WORKERS",
-        DEFAULT_INDEX_BLOB_FETCH_WORKERS,
-        1,
-        MAX_INDEX_BLOB_FETCH_WORKERS,
-    )
 
 
 def _index_progress_batch_files() -> int:
@@ -632,22 +623,6 @@ def _cloned_symbol_tuple(repository: str, commit_sha: str, row: sqlite3.Row) -> 
     )
 
 
-def _start_blob_prefetch(
-    repo: Any, changed_entries: list[Any]
-) -> tuple[ThreadPoolExecutor | None, dict[str, Future[bytes]], int]:
-    unique_changed: dict[str, Any] = {}
-    for entry in changed_entries:
-        unique_changed.setdefault(str(entry.sha), entry)
-    if not unique_changed:
-        return None, {}, 0
-    executor = ThreadPoolExecutor(
-        max_workers=_index_blob_fetch_workers(),
-        thread_name_prefix="mygithub12-blob",
-    )
-    futures = {sha: executor.submit(_decode_blob, repo, sha) for sha in unique_changed}
-    return executor, futures, len(unique_changed)
-
-
 def _tree_reuse_source(identity: dict[str, str]) -> sqlite3.Row | None:
     with _db() as db:
         return db.execute(
@@ -831,12 +806,13 @@ def _run_retention_after_build(repository: str, identity: dict[str, str], timing
 
 
 def _run_index_build(service: Any, identity: dict[str,str], job_id: str, strategy: str, base_commit_sha: str) -> None:
+    from app import local_git_mirror
+
     repository=identity["repository"]
     commit_sha=identity["commit_sha"]
     build_started=time.monotonic()
     timings_ms: dict[str,float]={}
-    executor: ThreadPoolExecutor | None = None
-    futures: dict[str, Future[bytes]] = {}
+    blob_reader: Any = None
     try:
         with _LOCK,_db() as db:
             db.execute("UPDATE jobs SET status='running',step='snapshot',started_at=?,revision=revision+1 WHERE job_id=?",(_now(),job_id))
@@ -861,12 +837,23 @@ def _run_index_build(service: Any, identity: dict[str,str], job_id: str, strateg
             _run_retention_after_build(repository,identity,timings_ms)
             return
 
-        repo=_service_repo(service,repository)
+        _check_repository_allowed(service,repository)
+        mirror_started=time.monotonic()
+        snapshot=local_git_mirror.sync_commit_snapshot(
+            repository,
+            commit_sha,
+            expected_tree_sha=identity["tree_sha"],
+        )
+        timings_ms["mirror_sync_ms"]=(time.monotonic()-mirror_started)*1000
+        if _job_cancelled(job_id):
+            _finish_cancelled_job(job_id)
+            return
+
         tree_started=time.monotonic()
-        tree=repo.get_git_tree(identity["tree_sha"],recursive=True)
+        tree_entries=local_git_mirror.list_tree_blobs(snapshot["path"],snapshot["tree_sha"])
         timings_ms["tree_fetch_ms"]=(time.monotonic()-tree_started)*1000
         candidate_entries=[
-            e for e in tree.tree
+            e for e in tree_entries
             if e.type=="blob"
             and not _excluded(str(e.path))
             and int(getattr(e,"size",0) or 0)<=MAX_FILE_BYTES
@@ -886,14 +873,16 @@ def _run_index_build(service: Any, identity: dict[str,str], job_id: str, strateg
         timings_ms["base_load_ms"]=(time.monotonic()-base_started)*1000
 
         changed_entries=[]
+        changed_sha_counts: dict[str,int]={}
         for e in entries:
             base=base_files.get(str(e.path))
             if not base or base["blob_sha"]!=e.sha:
                 changed_entries.append(e)
+                sha=str(e.sha)
+                changed_sha_counts[sha]=changed_sha_counts.get(sha,0)+1
         if _job_cancelled(job_id):
             _finish_cancelled_job(job_id)
             return
-        executor,futures,blob_fetch_requests=_start_blob_prefetch(repo,changed_entries)
 
         total=0
         symbol_count=0
@@ -901,18 +890,21 @@ def _run_index_build(service: Any, identity: dict[str,str], job_id: str, strateg
         reused=0
         reindexed=0
         decode_skipped=0
+        blob_fetch_requests=0
+        shared_blobs: dict[str,bytes]={}
         file_rows=[]
         symbol_rows=[]
         pulse=_IndexJobPulse(job_id)
         if pulse.pulse(0,force=True):
             _finish_cancelled_job(job_id)
-            if executor:
-                executor.shutdown(wait=False,cancel_futures=True)
             return
 
         assemble_started=time.monotonic()
         blob_fetch_wait_ms=0.0
         parse_ms=0.0
+        if changed_entries:
+            blob_reader=local_git_mirror.open_blob_reader(snapshot["path"])
+            blob_reader.__enter__()
         for idx,e in enumerate(entries,1):
             path=str(e.path)
             size=int(getattr(e,"size",0) or 0)
@@ -928,7 +920,20 @@ def _run_index_build(service: Any, identity: dict[str,str], job_id: str, strateg
                 cloned=[_cloned_symbol_tuple(repository,commit_sha,row) for row in base_symbols.get(path,[])]
             else:
                 wait_started=time.monotonic()
-                data=futures[str(e.sha)].result() if futures else _decode_blob(repo,e.sha)
+                sha=str(e.sha)
+                if sha in shared_blobs:
+                    data=shared_blobs[sha]
+                else:
+                    assert blob_reader is not None
+                    data=blob_reader.read_blob(sha)
+                    blob_fetch_requests+=1
+                    if changed_sha_counts.get(sha,0)>1:
+                        shared_blobs[sha]=data
+                remaining=changed_sha_counts.get(sha,0)-1
+                if remaining<=0:
+                    shared_blobs.pop(sha,None)
+                else:
+                    changed_sha_counts[sha]=remaining
                 blob_fetch_wait_ms+=(time.monotonic()-wait_started)*1000
                 try:
                     content=data.decode("utf-8")
@@ -936,8 +941,6 @@ def _run_index_build(service: Any, identity: dict[str,str], job_id: str, strateg
                     decode_skipped+=1
                     if pulse.pulse(idx):
                         _finish_cancelled_job(job_id)
-                        if executor:
-                            executor.shutdown(wait=False,cancel_futures=True)
                         return
                     continue
                 digest=hashlib.sha256(data).hexdigest()
@@ -962,13 +965,11 @@ def _run_index_build(service: Any, identity: dict[str,str], job_id: str, strateg
             symbol_rows.extend(cloned)
             if pulse.pulse(idx):
                 _finish_cancelled_job(job_id)
-                if executor:
-                    executor.shutdown(wait=False,cancel_futures=True)
                 return
 
-        if executor:
-            executor.shutdown(wait=True,cancel_futures=False)
-            executor=None
+        if blob_reader is not None:
+            blob_reader.__exit__(None,None,None)
+            blob_reader=None
         if pulse.pulse(len(entries),force=True):
             _finish_cancelled_job(job_id)
             return
@@ -980,6 +981,8 @@ def _run_index_build(service: Any, identity: dict[str,str], job_id: str, strateg
         manifest={
             **identity,
             "index_version":INDEX_VERSION,
+            "index_source":"local_git_mirror",
+            "mirror_generation":snapshot.get("mirror_generation"),
             "file_count":len(file_rows),
             "symbol_count":symbol_count,
             "size_bytes":total,
@@ -1009,15 +1012,14 @@ def _run_index_build(service: Any, identity: dict[str,str], job_id: str, strateg
         _update_index_manifest_telemetry(identity,timings_ms)
         _run_retention_after_build(repository,identity,timings_ms)
     except MyGithub12Error as exc:
-        if executor:
-            executor.shutdown(wait=False,cancel_futures=True)
         with _LOCK,_db() as db:
             db.execute("UPDATE jobs SET status='failed',step='failed',error_code=?,error_message=?,finished_at=?,revision=revision+1 WHERE job_id=?",(exc.code,exc.message,_now(),job_id))
     except Exception as exc:
-        if executor:
-            executor.shutdown(wait=False,cancel_futures=True)
         with _LOCK,_db() as db:
             db.execute("UPDATE jobs SET status='failed',step='failed',error_code='INDEX_BUILD_FAILED',error_message=?,finished_at=?,revision=revision+1 WHERE job_id=?",(str(exc)[:1000],_now(),job_id))
+    finally:
+        if blob_reader is not None:
+            blob_reader.__exit__(None,None,None)
 
 def _public_job(row: dict[str,Any]) -> dict[str,Any]:
     return {k:row.get(k) for k in ("job_id","repository","commit_sha","tree_sha","version","strategy","base_commit_sha","status","step","revision","progress_current","progress_total","reused_files","reindexed_files","error_code","error_message","created_at","started_at","finished_at")}

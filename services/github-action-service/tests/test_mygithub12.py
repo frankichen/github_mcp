@@ -577,6 +577,17 @@ def test_list_indexes_reports_the_same_grace_aware_workspace_pin_state(tmp_path,
     assert items[stale_commit]["pinned_by_workspace"] is False
 
 
+class _AllowedService:
+    def __init__(self, *, allowed: bool = True):
+        self.allowed = allowed
+        self.checked: list[str] = []
+
+    def _check_repository_allowed(self, repository: str) -> None:
+        self.checked.append(repository)
+        if not self.allowed:
+            raise mygithub12.MyGithub12Error("REPOSITORY_NOT_ALLOWED", "repository is not allowed")
+
+
 class _FastPathEntry:
     def __init__(self, path: str, sha: str, size: int):
         self.path = path
@@ -585,14 +596,58 @@ class _FastPathEntry:
         self.type = "blob"
 
 
-class _FastPathRepo:
-    def __init__(self, entries):
-        self.entries = entries
-        self.tree_calls = 0
+class _FakeMirrorBlobReader:
+    def __init__(self, blobs: dict[str, bytes], calls: list[str]):
+        self.blobs = blobs
+        self.calls = calls
+        self.closed = False
 
-    def get_git_tree(self, tree_sha, recursive=True):
-        self.tree_calls += 1
-        return type("Tree", (), {"tree": self.entries})()
+    def __enter__(self):
+        return self
+
+    def read_blob(self, sha: str) -> bytes:
+        self.calls.append(sha)
+        return self.blobs[sha]
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.closed = True
+
+
+def _configure_fake_local_mirror(monkeypatch, *, entries, blobs: dict[str, bytes], tree_calls: list[str] | None = None, blob_calls: list[str] | None = None):
+    from app import local_git_mirror
+
+    tree_log = tree_calls if tree_calls is not None else []
+    blob_log = blob_calls if blob_calls is not None else []
+
+    def fake_sync(repository: str, commit_sha: str, *, expected_tree_sha: str = ""):
+        return {
+            "path": "/tmp/fake-mirror.git",
+            "repository": repository,
+            "commit_sha": commit_sha,
+            "tree_sha": expected_tree_sha,
+            "mirror_generation": "unit-gen",
+            "fetched": True,
+            "cloned": False,
+            "source": "mirror",
+        }
+
+    def fake_list_tree(git_dir: str, tree_sha: str):
+        tree_log.append(tree_sha)
+        return entries
+
+    monkeypatch.setattr(local_git_mirror, "sync_commit_snapshot", fake_sync)
+    monkeypatch.setattr(local_git_mirror, "list_tree_blobs", fake_list_tree)
+    monkeypatch.setattr(
+        local_git_mirror,
+        "open_blob_reader",
+        lambda git_dir: _FakeMirrorBlobReader(blobs, blob_log),
+    )
+    monkeypatch.setattr(
+        mygithub12,
+        "_service_repo",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("index build must never access GitHub API")),
+    )
+    return tree_log, blob_log
 
 
 def _seed_fast_path_job(db, *, job_id: str, repository: str, commit_sha: str, tree_sha: str, strategy: str, base_commit_sha: str | None = None):
@@ -713,16 +768,11 @@ def test_binary_paths_are_filtered_before_blob_fetch_and_telemetry_is_exposed(tm
         _FastPathEntry("assets/logo.png", "4" * 40, 1024),
         _FastPathEntry("gradle/wrapper/gradle-wrapper.jar", "5" * 40, 4096),
     ]
-    repo = _FastPathRepo(entries)
-    monkeypatch.setattr(mygithub12, "_service_repo", lambda *args, **kwargs: repo)
-    calls = []
-
-    def fake_decode(_repo, sha):
-        calls.append(sha)
-        assert sha == "3" * 40
-        return b"def run():\n    return 1\n"
-
-    monkeypatch.setattr(mygithub12, "_decode_blob", fake_decode)
+    _, calls = _configure_fake_local_mirror(
+        monkeypatch,
+        entries=entries,
+        blobs={"3" * 40: b"def run():\n    return 1\n"},
+    )
     with mygithub12._db() as db:
         _seed_fast_path_job(
             db,
@@ -734,7 +784,7 @@ def test_binary_paths_are_filtered_before_blob_fetch_and_telemetry_is_exposed(tm
         )
 
     mygithub12._run_index_build(
-        object(),
+        _AllowedService(),
         {"repository": repository, "commit_sha": target, "tree_sha": tree_sha},
         "binary-job",
         "full",
@@ -750,10 +800,13 @@ def test_binary_paths_are_filtered_before_blob_fetch_and_telemetry_is_exposed(tm
     assert job["progress_total"] == 1
     assert [row["path"] for row in files] == ["code.py"]
     assert calls == ["3" * 40]
+    assert manifest["index_source"] == "local_git_mirror"
+    assert manifest["mirror_generation"] == "unit-gen"
     assert manifest["binary_path_skipped_count"] == 2
     assert manifest["changed_blob_entries"] == 1
     assert manifest["blob_fetch_requests"] == 1
     assert manifest["build_strategy"] == "full"
+    assert manifest["timings_ms"]["mirror_sync_ms"] >= 0
     assert manifest["timings_ms"]["build_total_ms"] >= 0
     assert manifest["timings_ms"]["retention_ms"] >= 0
 
@@ -764,9 +817,11 @@ def test_unknown_non_utf8_content_is_still_safely_skipped(tmp_path, monkeypatch)
     repository = "o/r"
     target = "6" * 40
     tree_sha = "7" * 40
-    repo = _FastPathRepo([_FastPathEntry("payload.unknown", "8" * 40, 2)])
-    monkeypatch.setattr(mygithub12, "_service_repo", lambda *args, **kwargs: repo)
-    monkeypatch.setattr(mygithub12, "_decode_blob", lambda *args, **kwargs: b"\xff\xfe")
+    _configure_fake_local_mirror(
+        monkeypatch,
+        entries=[_FastPathEntry("payload.unknown", "8" * 40, 2)],
+        blobs={"8" * 40: b"\xff\xfe"},
+    )
     with mygithub12._db() as db:
         _seed_fast_path_job(
             db,
@@ -778,7 +833,7 @@ def test_unknown_non_utf8_content_is_still_safely_skipped(tmp_path, monkeypatch)
         )
 
     mygithub12._run_index_build(
-        object(),
+        _AllowedService(),
         {"repository": repository, "commit_sha": target, "tree_sha": tree_sha},
         "unknown-binary-job",
         "full",
@@ -867,8 +922,11 @@ def test_unchanged_blob_reuses_symbol_metadata_with_target_commit_id(tmp_path, m
             strategy="incremental",
             base_commit_sha=base,
         )
-    repo = _FastPathRepo([_FastPathEntry("camera.py", blob, len(content.encode()))])
-    monkeypatch.setattr(mygithub12, "_service_repo", lambda *args, **kwargs: repo)
+    _, blob_calls = _configure_fake_local_mirror(
+        monkeypatch,
+        entries=[_FastPathEntry("camera.py", blob, len(content.encode()))],
+        blobs={},
+    )
     monkeypatch.setattr(
         mygithub12,
         "_symbols",
@@ -876,7 +934,7 @@ def test_unchanged_blob_reuses_symbol_metadata_with_target_commit_id(tmp_path, m
     )
 
     mygithub12._run_index_build(
-        object(),
+        _AllowedService(),
         {"repository": repository, "commit_sha": target, "tree_sha": "2" * 40},
         "symbol-reuse-job",
         "incremental",
@@ -896,6 +954,7 @@ def test_unchanged_blob_reuses_symbol_metadata_with_target_commit_id(tmp_path, m
     assert job["status"] == "completed"
     assert job["reused_files"] == 1
     assert job["reindexed_files"] == 0
+    assert blob_calls == []
     assert len(target_symbols) == len(base_symbols)
     for base_symbol, target_symbol in zip(base_symbols, target_symbols):
         assert target_symbol["name"] == base_symbol["name"]
@@ -913,30 +972,54 @@ def test_unchanged_blob_reuses_symbol_metadata_with_target_commit_id(tmp_path, m
     assert manifest["blob_fetch_requests"] == 0
 
 
-def test_blob_prefetch_deduplicates_sha_and_worker_setting_is_bounded(monkeypatch):
+def test_local_mirror_index_deduplicates_identical_blob_shas(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYGITHUB12_DB_PATH", str(tmp_path / "dedup-blobs.db"))
+    mygithub12.init_db()
+    repository = "o/r"
+    target = "1" * 40
+    tree_sha = "2" * 40
     entries = [
-        _FastPathEntry("a.py", "1" * 40, 1),
-        _FastPathEntry("b.py", "1" * 40, 1),
-        _FastPathEntry("c.py", "2" * 40, 1),
+        _FastPathEntry("a.py", "a" * 40, 12),
+        _FastPathEntry("b.py", "a" * 40, 12),
+        _FastPathEntry("c.py", "b" * 40, 12),
     ]
-    calls = []
-    monkeypatch.setenv("MYGITHUB12_INDEX_BLOB_FETCH_WORKERS", "99")
-    assert mygithub12._index_blob_fetch_workers() == mygithub12.MAX_INDEX_BLOB_FETCH_WORKERS
-    monkeypatch.setenv("MYGITHUB12_INDEX_BLOB_FETCH_WORKERS", "0")
-    assert mygithub12._index_blob_fetch_workers() == 1
-    monkeypatch.setenv("MYGITHUB12_INDEX_BLOB_FETCH_WORKERS", "4")
-    monkeypatch.setattr(mygithub12, "_decode_blob", lambda _repo, sha: calls.append(sha) or sha.encode())
-    executor, futures, request_count = mygithub12._start_blob_prefetch(object(), entries)
-    try:
-        assert request_count == 2
-        assert set(futures) == {"1" * 40, "2" * 40}
-        assert {sha: future.result() for sha, future in futures.items()} == {
-            "1" * 40: ("1" * 40).encode(),
-            "2" * 40: ("2" * 40).encode(),
-        }
-    finally:
-        executor.shutdown(wait=True)
-    assert sorted(calls) == ["1" * 40, "2" * 40]
+    _, calls = _configure_fake_local_mirror(
+        monkeypatch,
+        entries=entries,
+        blobs={
+            "a" * 40: b"x = 1\nprint(x)\n",
+            "b" * 40: b"y = 2\nprint(y)\n",
+        },
+    )
+    with mygithub12._db() as db:
+        _seed_fast_path_job(
+            db,
+            job_id="dedup-job",
+            repository=repository,
+            commit_sha=target,
+            tree_sha=tree_sha,
+            strategy="full",
+        )
+
+    mygithub12._run_index_build(
+        _AllowedService(),
+        {"repository": repository, "commit_sha": target, "tree_sha": tree_sha},
+        "dedup-job",
+        "full",
+        "",
+    )
+
+    with mygithub12._db() as db:
+        job = db.execute("SELECT * FROM jobs WHERE job_id='dedup-job'").fetchone()
+        manifest = json.loads(db.execute(
+            "SELECT manifest_json FROM indexes WHERE repository=? AND commit_sha=?",
+            (repository, target),
+        ).fetchone()[0])
+    assert job["status"] == "completed"
+    assert calls == ["a" * 40, "b" * 40]
+    assert manifest["changed_blob_entries"] == 3
+    assert manifest["blob_fetch_requests"] == 2
+    assert manifest["file_count"] == 3
 
 
 def test_same_tree_reuse_clones_index_without_github_tree_or_blob_reads(tmp_path, monkeypatch):
@@ -1021,12 +1104,14 @@ def test_full_strategy_bypasses_same_tree_reuse(tmp_path, monkeypatch):
             tree_sha=tree_sha,
             strategy="full",
         )
-    repo = _FastPathRepo([_FastPathEntry("code.py", blob, len(content.encode()))])
-    monkeypatch.setattr(mygithub12, "_service_repo", lambda *args, **kwargs: repo)
-    monkeypatch.setattr(mygithub12, "_decode_blob", lambda *args, **kwargs: content.encode())
+    tree_calls, _ = _configure_fake_local_mirror(
+        monkeypatch,
+        entries=[_FastPathEntry("code.py", blob, len(content.encode()))],
+        blobs={blob: content.encode()},
+    )
 
     mygithub12._run_index_build(
-        object(),
+        _AllowedService(),
         {"repository": repository, "commit_sha": target, "tree_sha": tree_sha},
         "full-bypass-job",
         "full",
@@ -1038,11 +1123,207 @@ def test_full_strategy_bypasses_same_tree_reuse(tmp_path, monkeypatch):
             "SELECT manifest_json FROM indexes WHERE repository=? AND commit_sha=?",
             (repository, target),
         ).fetchone()[0])
-    assert repo.tree_calls == 1
+    assert tree_calls == [tree_sha]
     assert manifest["build_strategy"] == "full"
+    assert manifest["index_source"] == "local_git_mirror"
     assert manifest.get("tree_reuse_commit_sha") is None
     assert manifest["reused_file_count"] == 0
     assert manifest["reindexed_file_count"] == 1
+
+
+def _git_cmd(cwd, *args):
+    import subprocess
+
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def test_real_local_git_mirror_clone_fetch_and_index_without_github_api(tmp_path, monkeypatch):
+    from app import local_git_mirror
+
+    monkeypatch.setenv("MYGITHUB12_DB_PATH", str(tmp_path / "real-mirror.db"))
+    monkeypatch.setenv("MYGITHUB12_MIRROR_ROOT", str(tmp_path / "mirrors"))
+    mygithub12.init_db()
+
+    remote_bare = tmp_path / "remote.git"
+    work = tmp_path / "work"
+    _git_cmd(tmp_path, "init", "--bare", str(remote_bare))
+    _git_cmd(tmp_path, "clone", str(remote_bare), str(work))
+    _git_cmd(work, "config", "user.email", "test@example.invalid")
+    _git_cmd(work, "config", "user.name", "Test User")
+
+    (work / "pkg").mkdir()
+    (work / "pkg" / "alpha.py").write_text("class Alpha:\n    def run(self):\n        return 1\n", encoding="utf-8")
+    (work / "empty.txt").write_text("", encoding="utf-8")
+    (work / "space dir").mkdir()
+    (work / "space dir" / "note 1.md").write_text("# Hello\n", encoding="utf-8")
+    (work / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    _git_cmd(work, "add", "-A")
+    _git_cmd(work, "commit", "-m", "initial")
+    _git_cmd(work, "push", "origin", "HEAD:refs/heads/main")
+    commit1 = _git_cmd(work, "rev-parse", "HEAD")
+    tree1 = _git_cmd(work, "rev-parse", "HEAD^{tree}")
+
+    repository = "owner/sample-repo"
+    monkeypatch.setattr(local_git_mirror, "authoritative_remote", lambda repo: str(remote_bare))
+    monkeypatch.setattr(
+        mygithub12,
+        "_service_repo",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("GitHub API must never be called during indexing")),
+    )
+    assert not hasattr(mygithub12, "_decode_blob")
+
+    service = _AllowedService()
+    with mygithub12._db() as db:
+        _seed_fast_path_job(
+            db,
+            job_id="real-job-1",
+            repository=repository,
+            commit_sha=commit1,
+            tree_sha=tree1,
+            strategy="auto",
+        )
+
+    mygithub12._run_index_build(
+        service,
+        {"repository": repository, "commit_sha": commit1, "tree_sha": tree1},
+        "real-job-1",
+        "auto",
+        "",
+    )
+
+    assert service.checked == [repository]
+    assert local_git_mirror.mirror_path(repository).exists()
+    with mygithub12._db() as db:
+        job1 = db.execute("SELECT * FROM jobs WHERE job_id='real-job-1'").fetchone()
+        manifest1 = json.loads(db.execute(
+            "SELECT manifest_json FROM indexes WHERE repository=? AND commit_sha=?",
+            (repository, commit1),
+        ).fetchone()[0])
+        files1 = {
+            row["path"]: row["content"]
+            for row in db.execute(
+                "SELECT path, content FROM files WHERE repository=? AND commit_sha=?",
+                (repository, commit1),
+            )
+        }
+        syms1 = [
+            row["qualified_name"]
+            for row in db.execute(
+                "SELECT qualified_name FROM symbols WHERE repository=? AND commit_sha=? ORDER BY start_line",
+                (repository, commit1),
+            )
+        ]
+    assert job1["status"] == "completed"
+    assert manifest1["index_source"] == "local_git_mirror"
+    assert manifest1["binary_path_skipped_count"] == 1
+    assert set(files1) == {"pkg/alpha.py", "empty.txt", "space dir/note 1.md"}
+    assert files1["empty.txt"] == ""
+    assert syms1 == ["Alpha", "Alpha.run"]
+
+    # Push a second commit to the remote and verify incremental git fetch + index reuse.
+    (work / "pkg" / "beta.py").write_text("def beta():\n    return 2\n", encoding="utf-8")
+    _git_cmd(work, "add", "-A")
+    _git_cmd(work, "commit", "-m", "add beta")
+    _git_cmd(work, "push", "origin", "HEAD:refs/heads/main")
+    commit2 = _git_cmd(work, "rev-parse", "HEAD")
+    tree2 = _git_cmd(work, "rev-parse", "HEAD^{tree}")
+
+    with mygithub12._db() as db:
+        _seed_fast_path_job(
+            db,
+            job_id="real-job-2",
+            repository=repository,
+            commit_sha=commit2,
+            tree_sha=tree2,
+            strategy="incremental",
+            base_commit_sha=commit1,
+        )
+
+    mygithub12._run_index_build(
+        service,
+        {"repository": repository, "commit_sha": commit2, "tree_sha": tree2},
+        "real-job-2",
+        "incremental",
+        commit1,
+    )
+
+    with mygithub12._db() as db:
+        job2 = db.execute("SELECT * FROM jobs WHERE job_id='real-job-2'").fetchone()
+        manifest2 = json.loads(db.execute(
+            "SELECT manifest_json FROM indexes WHERE repository=? AND commit_sha=?",
+            (repository, commit2),
+        ).fetchone()[0])
+    assert job2["status"] == "completed"
+    assert manifest2["index_source"] == "local_git_mirror"
+    assert manifest2["build_strategy"] == "incremental"
+    assert manifest2["reused_file_count"] == 3
+    assert manifest2["reindexed_file_count"] == 1
+    assert manifest2["blob_fetch_requests"] == 1
+
+    # Verify wrong tree SHA fails closed with MIRROR_IDENTITY_MISMATCH.
+    wrong_tree = "0" * 40 if tree2 != "0" * 40 else "1" * 40
+    with mygithub12._db() as db:
+        _seed_fast_path_job(
+            db,
+            job_id="real-job-mismatch",
+            repository=repository,
+            commit_sha=commit2,
+            tree_sha=wrong_tree,
+            strategy="full",
+        )
+
+    mygithub12._run_index_build(
+        service,
+        {"repository": repository, "commit_sha": commit2, "tree_sha": wrong_tree},
+        "real-job-mismatch",
+        "full",
+        "",
+    )
+
+    with mygithub12._db() as db:
+        mismatch_job = db.execute("SELECT * FROM jobs WHERE job_id='real-job-mismatch'").fetchone()
+    assert mismatch_job["status"] == "failed"
+    assert mismatch_job["error_code"] == "MIRROR_IDENTITY_MISMATCH"
+
+
+def test_index_build_rejects_unallowlisted_repository_before_mirror_sync(tmp_path, monkeypatch):
+    from app import local_git_mirror
+
+    monkeypatch.setenv("MYGITHUB12_DB_PATH", str(tmp_path / "unallowed.db"))
+    mygithub12.init_db()
+    monkeypatch.setattr(
+        local_git_mirror,
+        "sync_commit_snapshot",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unallowlisted repo must not sync mirror")),
+    )
+    with mygithub12._db() as db:
+        _seed_fast_path_job(
+            db,
+            job_id="unallowed-job",
+            repository="evil/repo",
+            commit_sha="a" * 40,
+            tree_sha="b" * 40,
+            strategy="full",
+        )
+
+    mygithub12._run_index_build(
+        _AllowedService(allowed=False),
+        {"repository": "evil/repo", "commit_sha": "a" * 40, "tree_sha": "b" * 40},
+        "unallowed-job",
+        "full",
+        "",
+    )
+
+    with mygithub12._db() as db:
+        job = db.execute("SELECT * FROM jobs WHERE job_id='unallowed-job'").fetchone()
+    assert job["status"] == "failed"
+    assert job["error_code"] == "REPOSITORY_NOT_ALLOWED"
 
 
 class _CIPlanEntry:
