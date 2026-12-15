@@ -21,6 +21,8 @@ sxt-production-release --from-private-ci \
 
 `--from-private-ci` 从验证通过的测试部署 ID 定位同一构建的保留产物；并与固定测试节点上的实际校验清单和 manifest 哈希比对。后端-only 包在本机通过准确源码的原有 build_frontend_assets 真实构建静态资产（缓存命中须逐文件校验，键包含 Git H5/OpenAPI/icon/构建输入、Node/npm）；不从生产服务器下载前端。完整包校验及来源回读成功后才 staging；复用已有组装包（`--release-dir`）和恢复已 staging 包（`--resume-staged`）均必须对照已验收测试后端清单和本地准确静态缓存重新完成独立来源校验，并核对七节点已 staging 校验清单与 manifest 哈希一致。所有运行状态、资产缓存、receipt、生产资源引用及 SSH known_hosts 仍留在现有受保护的本机目录 `/home/xiaowu/lenshub-resources/infra-20261204/production-release` 及其现有配置目录，严禁提交到 Git。
 
+正式公网/内网 Nginx 网关只复用各生产节点已验证的生产模板，不从 gongshi-test 制品同步网关配置；测试网关模板的 Git 差异不阻塞正式业务发布。Compose 和正式静态 Web 容器实际挂载的 `deploy/nginx/lenshub-test.conf` 仍属于运行结构检查，变更必须先审核运行模板。网关实际配置指纹、双网关 `nginx -t`、切换和健康验证不变。
+
 七节点真实架构检查、等价 runtime 模板、三区数据库预检/备份/正向 Migration、既有 node release_gate、双网关切换和 Worker/Scheduler leader 角色全部保留。跨区签发、短码摘要命名空间、其他不兼容协议须按独立协调切换契约验收，不得用常规 rolling。未完成的路由切换仅允许补偿恢复原路由，不自动回滚已完成 release，不执行 down、删除数据或重建网关。
 
 ## 验收

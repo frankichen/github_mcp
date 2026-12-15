@@ -13,6 +13,7 @@ import release_proof as p
 import production_artifact as a
 import production_release as r
 import stage
+import prepare_release_runtime as runtime
 
 SHA='a'*40; TREE='b'*40; RID='20261214-010101-'+SHA[:12]
 
@@ -20,6 +21,30 @@ def controller():
     return {'schema':'mygithub12-exact-main-release-proof-v1','repository':'frankichen/sxt','main_sha':SHA,'observed_at_utc':dt.datetime.now(dt.timezone.utc).isoformat(),'ci':{'repository':'frankichen/sxt','branch':'main','commit_sha':SHA,'tree_sha':TREE,'profile':'repo-auto-check','status':'passed','exit_code':0,'terminal':True,'cancel_requested':False,'job_id':'job','request_id':'request','attestation_available':True,'attestation_id':'attestation'},'steps':[{'step_name':'go:.:'+x,'status':'passed','exit_code':0} for x in p.CRITICAL],'workers':[{'online':True,'status':'idle','current_job':None}],'deployment':{'repository':'frankichen/sxt','environment':'gongshi-test','commit_sha':SHA,'current_git_sha':SHA,'private_ci_job_id':'job','status':'passed','exit_code':0,'rollback_attempted':False,'deployment_id':'deployment','current_release_id':'test-release'},'test_environment':{'source':'verified_release_registry','current_git_sha':SHA,'current_release_id':'test-release','manifest_verified':True,'checksum_verified':True,'health_verified':True,'services_healthy':True}}
 
 class ReleaseChecks(unittest.TestCase):
+    def test_test_gateway_changes_do_not_block_production_runtime(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            repo=pathlib.Path(d)
+            def git(*args):
+                return subprocess.check_output(['git','-C',str(repo),*args],stderr=subprocess.DEVNULL,text=True).strip()
+            def commit(path,content):
+                file=repo/path;file.parent.mkdir(parents=True,exist_ok=True);file.write_text(content)
+                git('add',path);git('-c','user.name=QA','-c','user.email=qa@example.invalid','commit','-m',path)
+                return git('rev-parse','HEAD')
+            git('init','-b','main')
+            gateway='deploy/nginx/lenshub-gateway-bluegreen.conf'
+            web='deploy/nginx/lenshub-test.conf'
+            compose='deploy/compose/lenshub.yml'
+            commit(gateway,'test gateway v1');commit(web,'static web v1');base=commit(compose,'compose v1')
+            gateway_changed=commit(gateway,'test gateway forwards legacy requests to production')
+            web_changed=commit(web,'static web v2')
+            compose_changed=commit(compose,'compose v2')
+            with patch.object(runtime,'SOURCE_REPO',repo):
+                self.assertEqual(runtime.verify_source(base,gateway_changed),[])
+                with self.assertRaisesRegex(RuntimeError,'deploy/nginx/lenshub-test.conf'):
+                    runtime.verify_source(gateway_changed,web_changed)
+                with self.assertRaisesRegex(RuntimeError,'deploy/compose/lenshub.yml'):
+                    runtime.verify_source(web_changed,compose_changed)
     def test_route_parsing_requires_paired_ports(self):
         for s in n.PORTS:self.assertEqual(n.parse_route(n.route_bytes(s)),s)
         with self.assertRaises(RuntimeError):n.parse_route(n.route_bytes('blue').replace(b'28081',b'28082'))

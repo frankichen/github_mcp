@@ -23,7 +23,9 @@ GATE_SCRIPT = CODE/'release_gate.py'
 SOURCE_REPO = pathlib.Path('/home/xiaowu/work/private-deploy-cache/frankichen-sxt.git')
 KNOWN = BASE.parent/'cn-connectivity'/'known_hosts'
 NODES = ['zs-cn-1'] + [f'zs-{r}-{i}' for r in ('de','us') for i in range(1,4)]
-STRUCTURAL_PATHS = ('deploy/compose','deploy/nginx')
+# Production public/private gateways reuse verified live production templates.
+# The release's static web container still mounts lenshub-test.conf.
+STRUCTURAL_PATHS = ('deploy/compose','deploy/nginx/lenshub-test.conf')
 
 
 def need(ok, message):
